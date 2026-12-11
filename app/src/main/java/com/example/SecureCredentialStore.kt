@@ -142,10 +142,47 @@ class SecureCredentialStore(context: Context) {
         }
     }
 
+    fun saveTrustedCertFingerprint(ip: String, fingerprintSha256: String): Boolean {
+        return try {
+            val obj = loadTrustedCertsInternal()
+            obj.put(ip.trim(), fingerprintSha256.trim().uppercase())
+            prefs.edit().putString(KEY_TRUSTED_CERTS_ENC, encrypt(obj.toString())).apply()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getTrustedCertFingerprint(ip: String): String? {
+        return try {
+            val obj = loadTrustedCertsInternal()
+            obj.optString(ip.trim(), "").takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun clearTrustedCertFingerprint(ip: String): Boolean {
+        return try {
+            val obj = loadTrustedCertsInternal()
+            obj.remove(ip.trim())
+            prefs.edit().putString(KEY_TRUSTED_CERTS_ENC, encrypt(obj.toString())).apply()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun loadProfilesInternal(): JSONArray {
         val enc = prefs.getString(KEY_PROFILES_ENC, null) ?: return JSONArray()
         val raw = decrypt(enc)
         return if (raw.isBlank()) JSONArray() else JSONArray(raw)
+    }
+
+    private fun loadTrustedCertsInternal(): JSONObject {
+        val enc = prefs.getString(KEY_TRUSTED_CERTS_ENC, null) ?: return JSONObject()
+        val raw = decrypt(enc)
+        return if (raw.isBlank()) JSONObject() else JSONObject(raw)
     }
 
     private fun buildProfileJson(
@@ -170,6 +207,7 @@ class SecureCredentialStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "zlt_s25_secure_profiles"
         private const val KEY_PROFILES_ENC = "profiles_enc_v1"
+        private const val KEY_TRUSTED_CERTS_ENC = "trusted_certs_enc_v1"
         private const val KEY_ACTIVE_IP = "active_ip"
         private const val KEY_ALIAS = "zlt_s25_master_key_v1"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"

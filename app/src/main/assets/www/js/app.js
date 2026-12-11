@@ -33,7 +33,7 @@ async function initializeApp() {
   if (!window.routerClient.isSimulation) {
     const net = window.routerDiscovery.getNetworkInfo();
     if (net.gatewayIp) {
-      window.routerClient.setTarget(net.gatewayIp, window.routerClient.scheme);
+      window.routerClient.setTarget(net.gatewayIp, window.routerClient.scheme, null, window.routerClient.port);
     }
   }
 
@@ -119,12 +119,48 @@ async function loadSectionData(sectionId) {
   else if (sectionId === 'settings') renderSavedProfiles();
 }
 
+function syncGatewaySettingsInputs() {
+  const ipInput = document.getElementById('settings-ip-input');
+  const authIp = document.getElementById('auth-ip');
+  const schemeSelect = document.getElementById('settings-scheme-select');
+  if (ipInput && document.activeElement !== ipInput) ipInput.value = window.routerClient.routerIp;
+  if (authIp && document.activeElement !== authIp) authIp.value = window.routerClient.routerIp;
+  if (schemeSelect) schemeSelect.value = window.routerClient.scheme;
+}
+
+function renderAuthDiagnosticsSummary() {
+  const stageEl = document.getElementById('auth-stage-summary');
+  const trustBox = document.getElementById('auth-ssl-trust-box');
+  const fpEl = document.getElementById('auth-ssl-fingerprint');
+  const net = window.routerDiscovery.getNetworkInfo();
+  const probe = window.routerClient.lastProbe;
+  const certInfo = window.routerClient.pendingCertInfo;
+
+  if (trustBox && fpEl) {
+    if (certInfo && certInfo.fingerprint) {
+      trustBox.style.display = 'flex';
+      fpEl.innerText = `SHA-256: ${certInfo.fingerprint}`;
+    } else {
+      trustBox.style.display = 'none';
+    }
+  }
+
+  if (stageEl) {
+    const wifiText = net.connectedToWifi ? `Wi-Fi OK (${net.gatewayIp || window.routerClient.routerIp})` : 'Wi-Fi غير متصل';
+    const protoText = `${window.routerClient.scheme.toUpperCase()}${window.routerClient.port > 0 ? ':' + window.routerClient.port : ''}`;
+    const apiText = window.routerClient.apiType || 'zlt_goform';
+    const reachText = probe ? (probe.reachable ? 'Reachable' : (probe.errorCode || 'Unreachable')) : 'Not probed';
+    stageEl.innerText = `${wifiText} | ${protoText} | API: ${apiText} | Probe: ${reachText}`;
+  }
+}
+
 function updateConnectionUi(statusObj) {
   const badge = document.getElementById('connection-badge');
   const badgeText = document.getElementById('connection-badge-text');
   const banner = document.getElementById('global-status-banner');
   const gwPill = document.getElementById('home-gateway-pill');
-  if (gwPill) gwPill.innerText = window.routerClient.routerIp;
+  if (gwPill) gwPill.innerText = `${window.routerClient.scheme}://${window.routerClient.routerIp}`;
+  syncGatewaySettingsInputs();
 
   if (window.routerClient.isSimulation) {
     badge.className = 'badge simulated';
@@ -144,14 +180,57 @@ function updateConnectionUi(statusObj) {
     badge.className = 'badge connected';
     badgeText.innerText = 'راوتر حقيقي متصل';
     banner.style.display = 'none';
+    return;
+  }
+
+  const errCode = statusObj?.errorCode || '';
+  const safeErr = window.securityManager.escapeHtml(
+    statusObj?.error || 'تعذر الاتصال براوتر ZLT S25 على الشبكة المحلية.'
+  );
+
+  if (statusObj?.sslSelfSigned) {
+    badge.className = 'badge simulated';
+    badgeText.innerText = 'شهادة HTTPS محلية';
+    banner.style.display = 'flex';
+    banner.className = 'alert-banner warning';
+    banner.innerHTML = `
+      <span>${safeErr}</span>
+      <div class="alert-actions">
+        <button class="btn btn-sm btn-warning" type="button" onclick="window.trustLocalRouterCert()">الوثوق بشهادة الراوتر والمتابعة</button>
+        <button class="btn btn-sm btn-secondary" type="button" onclick="window.openAuthModal()">تفاصيل الشهادة</button>
+      </div>
+    `;
+  } else if (statusObj?.authRequired || statusObj?.sessionExpired || errCode === 'AUTH_REQUIRED' || errCode === 'SESSION_EXPIRED') {
+    badge.className = 'badge simulated';
+    badgeText.innerText = statusObj?.sessionExpired ? 'انتهت الجلسة' : 'يتطلب تسجيل الدخول';
+    banner.style.display = 'flex';
+    banner.className = 'alert-banner warning';
+    banner.innerHTML = `
+      <span>${safeErr}</span>
+      <div class="alert-actions">
+        <button class="btn btn-sm" type="button" onclick="window.openAuthModal()">تسجيل الدخول الآن</button>
+        <button class="btn btn-sm btn-secondary" type="button" onclick="window.manualRefresh()">تحديث</button>
+      </div>
+    `;
+  } else if (statusObj?.unsupportedEndpoint || errCode === 'UNSUPPORTED_ENDPOINT' || errCode === 'ENDPOINT_NOT_FOUND') {
+    badge.className = 'badge simulated';
+    badgeText.innerText = 'واجهة ويب مختلفة';
+    banner.style.display = 'flex';
+    banner.className = 'alert-banner warning';
+    banner.innerHTML = `
+      <span>${safeErr}</span>
+      <div class="alert-actions">
+        <button class="btn btn-sm btn-secondary" type="button" onclick="window.viewConnectionDiagnostics()">عرض تقرير التشخيص</button>
+        <button class="btn btn-sm" type="button" onclick="window.runAutoDiscovery(false)">إعادة الفحص</button>
+      </div>
+    `;
   } else {
     badge.className = 'badge disconnected';
-    badgeText.innerText = 'غير متصل بالراوتر';
+    badgeText.innerText = errCode === 'TIMEOUT' ? 'انتهت المهلة' : 'غير متصل بالراوتر';
     banner.style.display = 'flex';
     banner.className = 'alert-banner danger';
-    const errMsg = window.securityManager.escapeHtml(statusObj?.error || 'تعذر الاتصال براوتر ZLT S25 على الشبكة المحلية.');
     banner.innerHTML = `
-      <span>${errMsg}</span>
+      <span>${safeErr}</span>
       <div class="alert-actions">
         <button class="btn btn-sm" type="button" onclick="window.manualRefresh()">إعادة المحاولة</button>
         <button class="btn btn-sm btn-secondary" type="button" onclick="window.openAuthModal()">تسجيل الدخول / الاكتشاف</button>
@@ -515,25 +594,77 @@ window.runAutoDiscovery = async (fromSettings) => {
   const result = window.routerDiscovery.discoverAndProbe(manual);
   const statusEl = document.getElementById('auth-discovery-status');
   if (result.found) {
-    window.routerClient.setTarget(result.ip, result.scheme || 'http');
-    document.getElementById('settings-ip-input').value = result.ip;
-    document.getElementById('auth-ip').value = result.ip;
-    if (statusEl) statusEl.innerText = `تم اكتشاف الراوتر على ${result.ip} (${result.scheme.toUpperCase()})`;
-    showToast(`تم اكتشاف البوابة: ${result.ip}`);
+    window.routerClient.setTarget(
+      result.ip,
+      result.scheme || 'http',
+      result.apiType || null,
+      result.port || -1
+    );
+    window.routerClient.lastProbe = result.probe || null;
+    if (result.sslSelfSigned || result.sslCertMismatch) {
+      window.routerClient.pendingCertInfo = {
+        ip: result.ip,
+        fingerprint: result.certFingerprint || '',
+        subject: result.certSubject || result.ip,
+        mismatch: Boolean(result.sslCertMismatch)
+      };
+      if (statusEl) statusEl.innerText = result.error || 'الراوتر يستخدم شهادة HTTPS محلية غير موثقة.';
+      showToast('تم العثور على الراوتر عبر HTTPS بشهادة محلية');
+    } else {
+      window.routerClient.pendingCertInfo = null;
+      window.routerClient.probedTargetKey = `${result.ip}:${result.scheme || 'http'}:${result.port || -1}`;
+      const apiLabel = result.apiType || 'zlt_goform';
+      if (statusEl) {
+        statusEl.innerText = `تم اكتشاف الراوتر على ${result.ip} (${(result.scheme || 'http').toUpperCase()} • ${apiLabel})`;
+      }
+      showToast(`تم اكتشاف البوابة: ${result.ip}`);
+    }
+    syncGatewaySettingsInputs();
+    renderAuthDiagnosticsSummary();
+    await refreshDashboardData();
   } else {
     if (result.ip) {
       document.getElementById('settings-ip-input').value = result.ip;
       document.getElementById('auth-ip').value = result.ip;
     }
     if (statusEl) statusEl.innerText = result.error || 'تعذر العثور على راوتر ZLT S25.';
+    renderAuthDiagnosticsSummary();
     showToast(result.error || 'لم يتم اكتشاف الراوتر');
   }
+};
+
+window.trustLocalRouterCert = async () => {
+  const cert = window.routerClient.pendingCertInfo;
+  if (!cert || !cert.fingerprint) {
+    showToast('لا توجد شهادة محلية بانتظار الاعتماد.');
+    return;
+  }
+  const ok = window.securityManager.trustRouterCertificate(cert.ip, cert.fingerprint);
+  if (!ok) {
+    showToast('تعذر حفظ بصمة الشهادة المحلية.');
+    return;
+  }
+  window.routerClient.pendingCertInfo = null;
+  window.routerClient.probedTargetKey = '';
+  showToast('تم اعتماد شهادة الراوتر المحلي لهذا العنوان');
+  await window.routerClient.ensureProbed(true);
+  renderAuthDiagnosticsSummary();
+  await refreshDashboardData();
+};
+
+window.viewConnectionDiagnostics = async () => {
+  window.closeModal('auth-modal');
+  switchSection('admin');
+  await window.loadRouterLogs();
+  const box = document.getElementById('router-logs-box');
+  if (box) box.scrollIntoView({ behavior: 'smooth', block: 'center' });
 };
 
 window.openAuthModal = () => {
   document.getElementById('auth-ip').value = window.routerClient.routerIp;
   document.getElementById('auth-error-msg').style.display = 'none';
   document.getElementById('auth-logout-btn').style.display = window.routerClient.isAuthenticated ? 'inline-flex' : 'none';
+  renderAuthDiagnosticsSummary();
   document.getElementById('auth-modal').classList.add('open');
 };
 
@@ -560,23 +691,30 @@ window.submitRouterLogin = async () => {
   }
 
   window.routerClient.setMode(false);
-  window.routerClient.setTarget(ip, document.getElementById('settings-scheme-select')?.value || 'http');
+  window.routerClient.setTarget(
+    ip,
+    document.getElementById('settings-scheme-select')?.value || window.routerClient.scheme,
+    window.routerClient.apiType,
+    window.routerClient.port
+  );
   document.getElementById('settings-sim-toggle').checked = false;
   document.getElementById('settings-ip-input').value = ip;
 
   const btn = document.getElementById('auth-submit-btn');
   btn.disabled = true;
-  btn.innerText = 'جاري المصادقة...';
+  btn.innerText = 'جاري الفحص والمصادقة...';
   errEl.style.display = 'none';
 
   const res = await window.routerClient.login(user, pass);
   btn.disabled = false;
   btn.innerText = 'تسجيل الدخول الحقيقي';
+  renderAuthDiagnosticsSummary();
 
   if (res.ok) {
     const net = window.routerDiscovery.getNetworkInfo();
     window.securityManager.saveEncryptedProfile(ip, window.routerClient.scheme, user, pass, net.ssid || '', remember);
     renderSavedProfiles();
+    syncGatewaySettingsInputs();
     window.closeModal('auth-modal');
     showToast('تم تسجيل الدخول بالراوتر بنجاح');
     await refreshDashboardData();
@@ -791,7 +929,12 @@ window.onNetworkStateChanged = () => {
   if (!window.routerClient.isSimulation) {
     const net = window.routerDiscovery.getNetworkInfo();
     if (net.connectedToWifi && net.gatewayIp) {
-      window.routerClient.setTarget(net.gatewayIp, window.routerClient.scheme);
+      window.routerClient.setTarget(
+        net.gatewayIp,
+        window.routerClient.scheme,
+        null,
+        window.routerClient.port
+      );
     }
     refreshDashboardData();
   }

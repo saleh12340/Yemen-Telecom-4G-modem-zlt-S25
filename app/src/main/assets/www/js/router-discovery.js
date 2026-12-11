@@ -1,6 +1,11 @@
 class RouterDiscovery {
+  getSecurityManager() {
+    return (typeof globalThis !== 'undefined' && globalThis.securityManager) || null;
+  }
+
   getNetworkInfo() {
-    if (!window.securityManager.hasNativeBridge()) {
+    const sec = this.getSecurityManager();
+    if (!sec || !sec.hasNativeBridge()) {
       return {
         connectedToWifi: false,
         suggestedGateway: '192.168.0.1',
@@ -10,7 +15,7 @@ class RouterDiscovery {
       };
     }
     try {
-      const raw = window.AndroidRouterBridge.getNetworkInfo();
+      const raw = globalThis.AndroidRouterBridge.getNetworkInfo();
       return JSON.parse(raw);
     } catch (_e) {
       return {
@@ -24,34 +29,39 @@ class RouterDiscovery {
   }
 
   probeRouter(ip) {
+    const sec = this.getSecurityManager();
     const cleanIp = (ip || '').trim();
-    if (!window.securityManager.isValidPrivateIp(cleanIp)) {
+    if (!sec || !sec.isValidPrivateIp(cleanIp)) {
       return {
         reachable: false,
+        errorCode: 'INVALID_IP',
         error: 'عنوان IP غير صالح. أدخل عنوان بوابة محلية مثل 192.168.0.1'
       };
     }
-    if (!window.securityManager.hasNativeBridge()) {
+    if (!sec.hasNativeBridge()) {
       return {
         reachable: false,
+        errorCode: 'NO_BRIDGE',
         error: 'الجسر البرمجي المحلي غير متاح خارج تطبيق أندرويد.'
       };
     }
     try {
-      const raw = window.AndroidRouterBridge.probeRouter(cleanIp);
+      const raw = globalThis.AndroidRouterBridge.probeRouter(cleanIp);
       return JSON.parse(raw);
     } catch (_e) {
       return {
         reachable: false,
-        error: 'تعذر فحص الراوتر على الشبكة المحلية.'
+        errorCode: 'PROBE_PARSE_ERROR',
+        error: 'تعذر تحليل نتيجة فحص الراوتر على الشبكة المحلية.'
       };
     }
   }
 
   discoverAndProbe(manualIp = '') {
+    const sec = this.getSecurityManager();
     const net = this.getNetworkInfo();
     const candidates = [];
-    if (manualIp && window.securityManager.isValidPrivateIp(manualIp)) {
+    if (manualIp && sec && sec.isValidPrivateIp(manualIp)) {
       candidates.push(manualIp.trim());
     }
     if (net.gatewayIp && !candidates.includes(net.gatewayIp)) {
@@ -64,17 +74,42 @@ class RouterDiscovery {
       if (!candidates.includes(fallback)) candidates.push(fallback);
     }
 
+    let primaryFailure = null;
+
     for (const candidate of candidates) {
       const probe = this.probeRouter(candidate);
+      if (probe.sslSelfSigned || probe.sslCertMismatch) {
+        return {
+          found: true,
+          sslSelfSigned: Boolean(probe.sslSelfSigned),
+          sslCertMismatch: Boolean(probe.sslCertMismatch),
+          ip: candidate,
+          scheme: 'https',
+          port: probe.port || -1,
+          certFingerprint: probe.certFingerprint || '',
+          certSubject: probe.certSubject || '',
+          errorCode: probe.errorCode || 'SSL_SELF_SIGNED',
+          error: probe.error || 'الراوتر يستخدم شهادة HTTPS محلية غير موثقة.',
+          network: net,
+          probe
+        };
+      }
       if (probe.reachable) {
         return {
           found: true,
           ip: candidate,
           scheme: probe.scheme || 'http',
+          port: probe.port || -1,
           apiType: probe.apiType || 'zlt_goform',
+          apiEndpointGet: probe.apiEndpointGet || '',
+          apiEndpointPost: probe.apiEndpointPost || '',
+          authRequired: Boolean(probe.authRequired),
           network: net,
           probe
         };
+      }
+      if (!primaryFailure) {
+        primaryFailure = probe;
       }
     }
 
@@ -82,11 +117,18 @@ class RouterDiscovery {
       found: false,
       ip: net.gatewayIp || net.suggestedGateway || manualIp || '192.168.0.1',
       network: net,
-      error: net.connectedToWifi
+      errorCode: primaryFailure?.errorCode || (net.connectedToWifi ? 'UNREACHABLE' : 'NO_WIFI'),
+      error: primaryFailure?.error || (net.connectedToWifi
         ? 'تم الاتصال بشبكة Wi-Fi ولكن صفحة إدارة ZLT S25 لم تستجب على البوابة المكتشفة.'
-        : 'الهاتف غير متصل بشبكة Wi-Fi. يرجى الاتصال بشبكة راوتر ZLT S25 أولاً.'
+        : 'الهاتف غير متصل بشبكة Wi-Fi. يرجى الاتصال بشبكة راوتر ZLT S25 أولاً.')
     };
   }
 }
 
-window.routerDiscovery = new RouterDiscovery();
+const routerDiscoveryInstance = new RouterDiscovery();
+if (typeof globalThis !== 'undefined') {
+  globalThis.routerDiscovery = routerDiscoveryInstance;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { RouterDiscovery };
+}

@@ -6,6 +6,7 @@ class StorageManager {
 
   get(key, defaultValue = null) {
     try {
+      if (typeof localStorage === 'undefined') return defaultValue;
       const val = localStorage.getItem(this.STORAGE_PREFIX + key);
       return val !== null ? JSON.parse(val) : defaultValue;
     } catch (_e) {
@@ -15,6 +16,7 @@ class StorageManager {
 
   set(key, value) {
     try {
+      if (typeof localStorage === 'undefined') return false;
       localStorage.setItem(this.STORAGE_PREFIX + key, JSON.stringify(value));
       return true;
     } catch (_e) {
@@ -24,6 +26,7 @@ class StorageManager {
 
   remove(key) {
     try {
+      if (typeof localStorage === 'undefined') return;
       localStorage.removeItem(this.STORAGE_PREFIX + key);
     } catch (_e) {
     }
@@ -32,7 +35,7 @@ class StorageManager {
   openDb() {
     if (this.dbPromise) return this.dbPromise;
     this.dbPromise = new Promise((resolve) => {
-      if (!window.indexedDB) {
+      if (typeof window === 'undefined' || !window.indexedDB) {
         resolve(null);
         return;
       }
@@ -117,4 +120,10 @@ class StorageManager {
   }
 }
 
-window.storageManager = new StorageManager();
+const storageManagerInstance = new StorageManager();
+if (typeof globalThis !== 'undefined') {
+  globalThis.storageManager = storageManagerInstance;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { StorageManager };
+}

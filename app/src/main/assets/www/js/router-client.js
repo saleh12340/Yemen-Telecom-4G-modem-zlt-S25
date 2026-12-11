@@ -83,31 +83,156 @@ class ZltSimulator {
 
 class RouterClient {
   constructor() {
-    this.routerIp = window.storageManager.get('router_ip', '192.168.0.1');
-    this.scheme = window.storageManager.get('router_scheme', 'http');
-    this.isSimulation = window.storageManager.get('is_simulation', false);
+    const storage = this.getStorage();
+    this.routerIp = storage ? storage.get('router_ip', '192.168.0.1') : '192.168.0.1';
+    this.scheme = storage ? storage.get('router_scheme', 'http') : 'http';
+    this.apiType = storage ? storage.get('router_api_type', 'zlt_goform') : 'zlt_goform';
+    this.port = storage ? Number(storage.get('router_port', -1)) : -1;
+    this.isSimulation = storage ? storage.get('is_simulation', false) : false;
     this.isAuthenticated = false;
     this.lastError = '';
+    this.lastErrorCode = '';
+    this.lastProbe = null;
+    this.probedTargetKey = '';
+    this.pendingCertInfo = null;
     this.simulator = new ZltSimulator();
+  }
+
+  getStorage() {
+    return (typeof globalThis !== 'undefined' && globalThis.storageManager) || null;
+  }
+
+  getSecurity() {
+    return (typeof globalThis !== 'undefined' && globalThis.securityManager) || null;
+  }
+
+  getDiscovery() {
+    return (typeof globalThis !== 'undefined' && globalThis.routerDiscovery) || null;
   }
 
   setMode(isSim) {
     this.isSimulation = Boolean(isSim);
-    window.storageManager.set('is_simulation', this.isSimulation);
+    const storage = this.getStorage();
+    if (storage) storage.set('is_simulation', this.isSimulation);
     if (this.isSimulation) {
       this.lastError = '';
+      this.lastErrorCode = '';
     }
   }
 
-  setTarget(ip, scheme = 'http') {
-    this.routerIp = (ip || '192.168.0.1').trim();
-    this.scheme = scheme === 'https' ? 'https' : 'http';
-    window.storageManager.set('router_ip', this.routerIp);
-    window.storageManager.set('router_scheme', this.scheme);
+  setTarget(ip, scheme = 'http', apiType = null, port = -1) {
+    const nextIp = (ip || '192.168.0.1').trim();
+    const nextScheme = scheme === 'https' ? 'https' : 'http';
+    const nextPort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : -1;
+    const ipChanged = nextIp !== this.routerIp;
+
+    this.routerIp = nextIp;
+    this.scheme = nextScheme;
+    this.port = nextPort;
+    if (apiType) {
+      this.apiType = apiType;
+    }
+
+    if (ipChanged) {
+      this.isAuthenticated = false;
+      this.probedTargetKey = '';
+      this.lastProbe = null;
+      this.pendingCertInfo = null;
+    }
+
+    const storage = this.getStorage();
+    if (storage) {
+      storage.set('router_ip', this.routerIp);
+      storage.set('router_scheme', this.scheme);
+      storage.set('router_api_type', this.apiType);
+      storage.set('router_port', this.port);
+    }
+
+    const sec = this.getSecurity();
+    if (sec && sec.hasNativeBridge() && typeof globalThis.AndroidRouterBridge.setRouterPort === 'function') {
+      try {
+        globalThis.AndroidRouterBridge.setRouterPort(this.routerIp, this.port);
+      } catch (_e) {
+      }
+    }
+  }
+
+  getEndpoints() {
+    if (this.apiType === 'tozed_reqproc') {
+      return {
+        getPath: '/reqproc/proc_get',
+        postPath: '/reqproc/proc_post'
+      };
+    }
+    return {
+      getPath: '/goform/goform_get_cmd_process',
+      postPath: '/goform/goform_set_cmd_process'
+    };
+  }
+
+  async ensureProbed(force = false) {
+    const discovery = this.getDiscovery();
+    const sec = this.getSecurity();
+    if (!discovery || !sec || !sec.hasNativeBridge()) {
+      return { ok: true, skipped: true };
+    }
+    const targetKey = `${this.routerIp}:${this.scheme}:${this.port}`;
+    if (!force && this.probedTargetKey === targetKey && this.lastProbe) {
+      return { ok: true, probe: this.lastProbe };
+    }
+
+    const probe = discovery.probeRouter(this.routerIp);
+    this.lastProbe = probe;
+
+    if (probe.sslSelfSigned || probe.sslCertMismatch) {
+      this.pendingCertInfo = {
+        ip: this.routerIp,
+        fingerprint: probe.certFingerprint || '',
+        subject: probe.certSubject || this.routerIp,
+        issuer: probe.certIssuer || this.routerIp,
+        mismatch: Boolean(probe.sslCertMismatch)
+      };
+      this.lastErrorCode = probe.errorCode || 'SSL_SELF_SIGNED';
+      this.lastError = probe.error || 'الراوتر يستخدم شهادة HTTPS محلية غير موثقة.';
+      return {
+        ok: false,
+        sslSelfSigned: Boolean(probe.sslSelfSigned),
+        sslCertMismatch: Boolean(probe.sslCertMismatch),
+        certFingerprint: probe.certFingerprint || '',
+        certSubject: probe.certSubject || '',
+        errorCode: this.lastErrorCode,
+        error: this.lastError,
+        probe
+      };
+    }
+
+    if (!probe.reachable) {
+      this.probedTargetKey = '';
+      this.lastErrorCode = probe.errorCode || 'UNREACHABLE';
+      this.lastError = probe.error || `تعذر الوصول إلى الراوتر (${this.routerIp})`;
+      return {
+        ok: false,
+        offline: true,
+        errorCode: this.lastErrorCode,
+        error: this.lastError,
+        probe
+      };
+    }
+
+    this.pendingCertInfo = null;
+    this.setTarget(
+      this.routerIp,
+      probe.scheme || this.scheme,
+      probe.apiType || this.apiType,
+      Number.isInteger(probe.port) ? probe.port : -1
+    );
+    this.probedTargetKey = `${this.routerIp}:${this.scheme}:${this.port}`;
+    return { ok: true, probe };
   }
 
   async nativeRequest(method, path, body = null) {
-    if (!window.securityManager.hasNativeBridge()) {
+    const sec = this.getSecurity();
+    if (!sec || !sec.hasNativeBridge()) {
       return {
         ok: false,
         status: 0,
@@ -116,7 +241,7 @@ class RouterClient {
       };
     }
     try {
-      const raw = window.AndroidRouterBridge.requestRouter(
+      const raw = globalThis.AndroidRouterBridge.requestRouter(
         method,
         this.routerIp,
         this.scheme,
@@ -135,46 +260,268 @@ class RouterClient {
     }
   }
 
-  async goformGet(cmds) {
-    const query = `/goform/goform_get_cmd_process?isTest=false&cmd=${encodeURIComponent(cmds)}&multi_data=1&_=${Date.now()}`;
-    const res = await this.nativeRequest('GET', query);
-    if (!res.ok) {
-      this.lastError = res.error || 'تعذر الوصول للراوتر';
-      return { ok: false, error: this.lastError, offline: res.status === 0 };
+  syncSchemeFromResponse(res) {
+    if (res && res.effectiveScheme && (res.effectiveScheme === 'http' || res.effectiveScheme === 'https')) {
+      const nextPort = Number.isInteger(res.effectivePort) ? res.effectivePort : this.port;
+      if (res.effectiveScheme !== this.scheme || nextPort !== this.port) {
+        this.setTarget(this.routerIp, res.effectiveScheme, this.apiType, nextPort);
+      }
     }
-    try {
-      const json = JSON.parse(res.body || '{}');
-      return { ok: true, data: json };
-    } catch (_e) {
+  }
+
+  buildUnsupportedEndpointError(probe = this.lastProbe) {
+    const titlePart = probe && probe.htmlTitle ? ` (${probe.htmlTitle})` : '';
+    const hints = probe && Array.isArray(probe.detectedHints) && probe.detectedHints.length
+      ? ` المسارات المكتشفة: ${probe.detectedHints.join(', ')}`
+      : '';
+    return `واجهة الويب للراوتر متاحة${titlePart} على ${this.scheme}://${this.routerIp}، لكن لم تُكتشف نقطة تحكم متوافقة (/goform/ أو /reqproc/).${hints}`;
+  }
+
+  async goformGet(cmds, allowAutoProbeRetry = true) {
+    const sec = this.getSecurity();
+    if (sec && sec.hasNativeBridge() && !this.probedTargetKey) {
+      const probed = await this.ensureProbed(false);
+      if (!probed.ok) {
+        return probed;
+      }
+    }
+
+    if (this.apiType === 'web_html_only') {
+      const msg = this.buildUnsupportedEndpointError();
+      this.lastErrorCode = 'UNSUPPORTED_ENDPOINT';
+      this.lastError = msg;
       return {
         ok: false,
-        error: 'استجابة غير متوقعة من واجهة الراوتر (ليست JSON). قد تكون الجلسة منتهية.'
+        unsupportedEndpoint: true,
+        errorCode: 'UNSUPPORTED_ENDPOINT',
+        error: msg,
+        probe: this.lastProbe
+      };
+    }
+
+    const { getPath } = this.getEndpoints();
+    const query = `${getPath}?isTest=false&cmd=${encodeURIComponent(cmds)}&multi_data=1&_=${Date.now()}`;
+    const res = await this.nativeRequest('GET', query);
+    this.syncSchemeFromResponse(res);
+
+    if (!res.ok) {
+      if (res.errorCode === 'SSL_SELF_SIGNED' || res.errorCode === 'SSL_CERT_MISMATCH') {
+        this.pendingCertInfo = {
+          ip: this.routerIp,
+          fingerprint: res.certFingerprint || '',
+          subject: res.certSubject || this.routerIp,
+          mismatch: res.errorCode === 'SSL_CERT_MISMATCH'
+        };
+        this.lastErrorCode = res.errorCode;
+        this.lastError = res.error;
+        return {
+          ok: false,
+          sslSelfSigned: res.errorCode === 'SSL_SELF_SIGNED',
+          sslCertMismatch: res.errorCode === 'SSL_CERT_MISMATCH',
+          certFingerprint: res.certFingerprint || '',
+          certSubject: res.certSubject || '',
+          errorCode: res.errorCode,
+          error: res.error
+        };
+      }
+
+      if (res.status === 404 && allowAutoProbeRetry) {
+        const previousEndpoint = `${this.scheme}:${this.apiType}`;
+        const reprobe = await this.ensureProbed(true);
+        if (!reprobe.ok) return reprobe;
+        const nextEndpoint = `${this.scheme}:${this.apiType}`;
+        if (nextEndpoint !== previousEndpoint && this.apiType !== 'web_html_only') {
+          return this.goformGet(cmds, false);
+        }
+        const msg = this.apiType === 'web_html_only'
+          ? this.buildUnsupportedEndpointError(this.lastProbe)
+          : `الراوتر متاح، لكن المسار (${getPath}) غير مدعوم على هذا الفيرموير (HTTP 404).`;
+        this.lastErrorCode = 'ENDPOINT_NOT_FOUND';
+        this.lastError = msg;
+        return {
+          ok: false,
+          unsupportedEndpoint: true,
+          httpStatus: 404,
+          errorCode: 'ENDPOINT_NOT_FOUND',
+          error: msg
+        };
+      }
+
+      if (res.status === 401 || res.status === 403 || res.errorCode === 'HTTP_AUTH_REQUIRED') {
+        const wasAuthed = this.isAuthenticated;
+        this.isAuthenticated = false;
+        const code = wasAuthed ? 'SESSION_EXPIRED' : 'AUTH_REQUIRED';
+        const msg = wasAuthed
+          ? 'انتهت جلسة الإدارة في الراوتر. يرجى إعادة تسجيل الدخول.'
+          : 'الراوتر متصل ويستجيب، لكنه يتطلب تسجيل الدخول بحساب الإدارة أولاً.';
+        this.lastErrorCode = code;
+        this.lastError = msg;
+        return {
+          ok: false,
+          authRequired: true,
+          sessionExpired: wasAuthed,
+          httpStatus: res.status,
+          errorCode: code,
+          error: msg
+        };
+      }
+
+      this.lastErrorCode = res.errorCode || (res.status === 0 ? 'UNREACHABLE' : 'HTTP_ERROR');
+      this.lastError = res.error || (res.status > 0
+        ? `رد الراوتر برمز خطأ HTTP ${res.status} على المسار ${getPath}.`
+        : 'تعذر الوصول للراوتر على الشبكة المحلية.');
+      return {
+        ok: false,
+        offline: res.status === 0,
+        httpStatus: res.status,
+        errorCode: this.lastErrorCode,
+        error: this.lastError
+      };
+    }
+
+    const trimmed = (res.body || '').trim();
+    if (trimmed.startsWith('<')) {
+      const wasAuthed = this.isAuthenticated;
+      this.isAuthenticated = false;
+      const code = wasAuthed ? 'SESSION_EXPIRED' : 'AUTH_REQUIRED';
+      const msg = wasAuthed
+        ? 'انتهت جلسة الإدارة وأعاد الراوتر صفحة تسجيل الدخول.'
+        : 'الراوتر متصل، لكنه أعاد صفحة HTML بدلاً من بيانات الحالة. يرجى تسجيل الدخول.';
+      this.lastErrorCode = code;
+      this.lastError = msg;
+      return {
+        ok: false,
+        authRequired: true,
+        sessionExpired: wasAuthed,
+        httpStatus: res.status,
+        errorCode: code,
+        error: msg
+      };
+    }
+
+    try {
+      const json = JSON.parse(trimmed || '{}');
+      return { ok: true, data: json };
+    } catch (_e) {
+      this.lastErrorCode = 'INVALID_JSON';
+      this.lastError = 'استجابة غير متوقعة من واجهة الراوتر (ليست JSON صالحاً).';
+      return {
+        ok: false,
+        errorCode: 'INVALID_JSON',
+        error: this.lastError
       };
     }
   }
 
-  async goformSet(params) {
+  async goformSet(params, allowAutoProbeRetry = true) {
+    const sec = this.getSecurity();
+    if (sec && sec.hasNativeBridge() && !this.probedTargetKey) {
+      const probed = await this.ensureProbed(false);
+      if (!probed.ok) return probed;
+    }
+
+    if (this.apiType === 'web_html_only') {
+      return {
+        ok: false,
+        unsupportedEndpoint: true,
+        errorCode: 'UNSUPPORTED_ENDPOINT',
+        error: this.buildUnsupportedEndpointError()
+      };
+    }
+
+    const { postPath } = this.getEndpoints();
     const form = new URLSearchParams();
     form.append('isTest', 'false');
     Object.entries(params).forEach(([k, v]) => {
       form.append(k, String(v));
     });
-    const res = await this.nativeRequest('POST', '/goform/goform_set_cmd_process', form.toString());
+
+    const res = await this.nativeRequest('POST', postPath, form.toString());
+    this.syncSchemeFromResponse(res);
+
     if (!res.ok) {
-      return { ok: false, error: res.error || 'فشل إرسال الأمر للراوتر' };
+      if (res.status === 404 && allowAutoProbeRetry) {
+        const previousEndpoint = `${this.scheme}:${this.apiType}`;
+        const reprobe = await this.ensureProbed(true);
+        if (!reprobe.ok) return reprobe;
+        if (`${this.scheme}:${this.apiType}` !== previousEndpoint && this.apiType !== 'web_html_only') {
+          return this.goformSet(params, false);
+        }
+      }
+      if (res.status === 401 || res.status === 403 || res.errorCode === 'HTTP_AUTH_REQUIRED') {
+        this.isAuthenticated = false;
+        return {
+          ok: false,
+          authRequired: true,
+          sessionExpired: true,
+          httpStatus: res.status,
+          errorCode: 'SESSION_EXPIRED',
+          error: 'رفض الراوتر الأمر لعدم وجود جلسة مسجلة دخول أو انتهائها.'
+        };
+      }
+      return {
+        ok: false,
+        offline: res.status === 0,
+        httpStatus: res.status,
+        errorCode: res.errorCode || 'HTTP_ERROR',
+        error: res.error || `فشل إرسال الأمر إلى ${postPath} (HTTP ${res.status})`
+      };
     }
+
+    const trimmed = (res.body || '').trim();
+    if (trimmed.startsWith('<')) {
+      this.isAuthenticated = false;
+      return {
+        ok: false,
+        sessionExpired: true,
+        errorCode: 'SESSION_EXPIRED',
+        error: 'أعاد الراوتر صفحة الويب بدلاً من نتيجة JSON. قد تكون الجلسة منتهية.'
+      };
+    }
+
     try {
-      const json = JSON.parse(res.body || '{}');
+      const json = JSON.parse(trimmed || '{}');
       const resultStr = String(json.result ?? '').toLowerCase();
       if (resultStr === '0' || resultStr === 'success' || json.success === true) {
         return { ok: true, data: json };
       }
-      if (resultStr === 'failure' || resultStr === '3' || resultStr === '4') {
-        return { ok: false, sessionExpired: resultStr === '3', error: 'رفض الراوتر التعديل أو انتهت الجلسة.' };
+      if (resultStr === '1') {
+        return {
+          ok: false,
+          errorCode: 'ROUTER_REJECTED',
+          rawResult: resultStr,
+          error: 'رفض الراوتر التعديل أو كلمة المرور غير صحيحة (result=1).'
+        };
       }
-      return { ok: false, error: `نتيجة غير مؤكدة من الراوتر (${json.result || 'unknown'})` };
+      if (resultStr === '3') {
+        this.isAuthenticated = false;
+        return {
+          ok: false,
+          sessionExpired: true,
+          errorCode: 'SESSION_EXPIRED',
+          rawResult: resultStr,
+          error: 'انتهت جلسة الإدارة أو رمز التحقق (result=3). يرجى إعادة تسجيل الدخول.'
+        };
+      }
+      if (resultStr === 'failure' || resultStr === '2' || resultStr === '4') {
+        return {
+          ok: false,
+          errorCode: 'ROUTER_REJECTED',
+          rawResult: resultStr,
+          error: `رفض الراوتر العملية (${resultStr}).`
+        };
+      }
+      return {
+        ok: false,
+        errorCode: 'UNKNOWN_RESULT',
+        error: `نتيجة غير مؤكدة من الراوتر (${json.result || 'empty'})`
+      };
     } catch (_e) {
-      return { ok: false, error: 'تعذر قراءة رد الراوتر بعد إرسال التعديل.' };
+      return {
+        ok: false,
+        errorCode: 'INVALID_JSON',
+        error: 'تعذر قراءة رد الراوتر بعد إرسال التعديل.'
+      };
     }
   }
 
@@ -184,58 +531,105 @@ class RouterClient {
       return { ok: true, isSimulation: true };
     }
     if (!password) {
-      return { ok: false, error: 'يرجى إدخال كلمة مرور الإدارة.' };
+      return { ok: false, errorCode: 'EMPTY_PASSWORD', error: 'يرجى إدخال كلمة مرور الإدارة.' };
     }
 
-    // Step 1: Query login challenge (LD) and SHA256 support flag
-    const pre = await this.goformGet('LD,wa_inner_version,WEB_ATTR_IF_SUPPORT_SHA256,loginfo');
-    if (!pre.ok) {
-      return { ok: false, error: pre.error };
+    // Step 1: Probe router protocol (HTTP/HTTPS, redirects, self-signed cert) & endpoint family (/goform vs /reqproc)
+    const probed = await this.ensureProbed(true);
+    if (!probed.ok) {
+      return probed;
+    }
+    if (this.apiType === 'web_html_only') {
+      return {
+        ok: false,
+        unsupportedEndpoint: true,
+        errorCode: 'UNSUPPORTED_ENDPOINT',
+        error: this.buildUnsupportedEndpointError(probed.probe),
+        probe: probed.probe
+      };
     }
 
-    const d = pre.data || {};
+    // Step 2: Query login challenge (LD) and SHA256 flag (tolerate 401/empty pre-login on locked firmware)
+    const pre = await this.goformGet('LD,wa_inner_version,WEB_ATTR_IF_SUPPORT_SHA256,loginfo', false);
+    if (!pre.ok && pre.offline) {
+      return pre;
+    }
+    if (!pre.ok && (pre.sslSelfSigned || pre.sslCertMismatch || pre.unsupportedEndpoint)) {
+      return pre;
+    }
+
+    const d = pre.ok ? (pre.data || {}) : {};
     const ld = d.LD || '';
     const supportsSha = String(d.WEB_ATTR_IF_SUPPORT_SHA256 || '') === '1' || ld.length > 0;
+    const sec = this.getSecurity();
 
-    let encodedPass = window.securityManager.base64Encode(password);
-    if (supportsSha && ld) {
-      const pHash = window.securityManager.sha256Hex(password);
-      encodedPass = window.securityManager.sha256Hex(pHash + ld);
+    let encodedPass = sec ? sec.base64Encode(password) : password;
+    if (supportsSha && ld && sec) {
+      const pHash = sec.sha256Hex(password);
+      if (pHash) {
+        encodedPass = sec.sha256Hex(pHash + ld);
+      }
     }
 
     let loginRes = await this.goformSet({
       goformId: 'LOGIN',
       username: username || 'admin',
       password: encodedPass
-    });
+    }, false);
 
-    // Fallback to Base64 if router returned failure on SHA-256
-    if (!loginRes.ok && supportsSha) {
-      const b64Pass = window.securityManager.base64Encode(password);
-      loginRes = await this.goformSet({
-        goformId: 'LOGIN',
-        username: username || 'admin',
-        password: b64Pass
-      });
+    // Fallback to Base64 if firmware rejects SHA-256 or didn't accept challenge
+    if (!loginRes.ok && !loginRes.offline && supportsSha && sec) {
+      const b64Pass = sec.base64Encode(password);
+      if (b64Pass && b64Pass !== encodedPass) {
+        loginRes = await this.goformSet({
+          goformId: 'LOGIN',
+          username: username || 'admin',
+          password: b64Pass
+        }, false);
+      }
     }
 
     if (!loginRes.ok) {
       this.isAuthenticated = false;
-      return { ok: false, error: 'فشل تسجيل الدخول. تأكد من كلمة المرور أو اسم المستخدم.' };
+      const reason = loginRes.rawResult
+        ? `رفض الراوتر تسجيل الدخول (رمز ${loginRes.rawResult}). تأكد من كلمة مرور الإدارة.`
+        : (loginRes.error || 'فشل تسجيل الدخول. تأكد من كلمة المرور أو اسم المستخدم.');
+      return {
+        ok: false,
+        errorCode: loginRes.offline ? (loginRes.errorCode || 'UNREACHABLE') : 'AUTH_REJECTED',
+        error: reason
+      };
     }
 
     // Verify session state via loginfo read-back
-    const verify = await this.goformGet('loginfo');
-    const loggedIn = verify.ok && (verify.data.loginfo === 'ok' || verify.data.loginfo === '0' || verify.data.loginfo === '1');
-    this.isAuthenticated = Boolean(loggedIn || loginRes.ok);
+    const verify = await this.goformGet('loginfo,wa_inner_version', false);
+    const logVal = String(verify.data?.loginfo || '').toLowerCase();
+    const explicitDenied = logVal === 'no' || logVal === 'false' || logVal === 'fail' || logVal === 'logout';
+    if (!verify.ok || explicitDenied) {
+      this.isAuthenticated = false;
+      return {
+        ok: false,
+        errorCode: 'AUTH_REJECTED',
+        error: 'أعاد الراوتر استجابة نجاح مبدئية لكن جلسة التحقق (loginfo) بقيت غير مفعلة. تأكد من كلمة المرور.'
+      };
+    }
+
+    this.isAuthenticated = true;
     this.lastError = '';
-    return { ok: true, verifiedLoginfo: verify.data?.loginfo || '' };
+    this.lastErrorCode = '';
+    return {
+      ok: true,
+      scheme: this.scheme,
+      apiType: this.apiType,
+      verifiedLoginfo: verify.data?.loginfo || 'ok'
+    };
   }
 
   async logout() {
-    if (!this.isSimulation && window.securityManager.hasNativeBridge()) {
-      await this.goformSet({ goformId: 'LOGOUT' }).catch(() => {});
-      window.AndroidRouterBridge.clearSessionCookies(this.routerIp);
+    const sec = this.getSecurity();
+    if (!this.isSimulation && sec && sec.hasNativeBridge()) {
+      await this.goformSet({ goformId: 'LOGOUT' }, false).catch(() => {});
+      globalThis.AndroidRouterBridge.clearSessionCookies(this.routerIp);
     }
     this.isAuthenticated = false;
     return { ok: true };
@@ -256,11 +650,28 @@ class RouterClient {
 
     const res = await this.goformGet(cmds);
     if (!res.ok) {
-      return { ok: false, offline: res.offline, error: res.error };
+      return res;
     }
-    const d = res.data;
-    if (d.loginfo && d.loginfo !== 'ok' && d.loginfo !== '0' && d.loginfo !== '1') {
+    const d = res.data || {};
+    const logVal = String(d.loginfo || '').toLowerCase();
+    const loggedOutByField = logVal === 'no' || logVal === 'false' || logVal === 'fail' || logVal === 'logout';
+    const hasAnyCoreField = Boolean(
+      d.wa_inner_version || d.cr_version || d.hardware_version || d.model_name ||
+      d.ppp_status || d.modem_main_state || d.network_type || d.wan_ipaddr
+    );
+
+    if (loggedOutByField || (!hasAnyCoreField && !this.isAuthenticated)) {
+      const wasAuthed = this.isAuthenticated;
       this.isAuthenticated = false;
+      return {
+        ok: false,
+        authRequired: true,
+        sessionExpired: wasAuthed,
+        errorCode: wasAuthed ? 'SESSION_EXPIRED' : 'AUTH_REQUIRED',
+        error: wasAuthed
+          ? 'انتهت جلسة الراوتر. يرجى إعادة تسجيل الدخول.'
+          : 'الراوتر متصل، يرجى تسجيل الدخول بحساب الإدارة لعرض القراءات الحية.'
+      };
     }
 
     const rxRate = Number(d.realtime_rx_thrpt || 0);
@@ -273,15 +684,17 @@ class RouterClient {
       ok: true,
       isSimulation: false,
       routerConnected: true,
-      ipv4Status: connected ? 'متصل (Connected)' : (d.ppp_status || 'غير متصل'),
-      simStatus: d.modem_main_state === 'modem_init_complete' || connected ? 'طبيعي' : (d.modem_main_state || 'غير متاح'),
-      operator: d.network_provider || 'غير متاح',
-      networkMode: d.network_type || 'غير متاح',
+      scheme: this.scheme,
+      apiType: this.apiType,
+      ipv4Status: connected ? 'متصل (Connected)' : (d.ppp_status || 'غير متاح في هذا الفيرموير'),
+      simStatus: d.modem_main_state === 'modem_init_complete' || connected ? 'طبيعي' : (d.modem_main_state || 'غير متاح في هذا الفيرموير'),
+      operator: d.network_provider || 'غير متاح في هذا الفيرموير',
+      networkMode: d.network_type || 'غير متاح في هذا الفيرموير',
       wanIp: d.wan_ipaddr || '--',
       dns: [d.ipv4_dns1 || d.primary_dns, d.ipv4_dns2].filter(Boolean).join(', ') || '--',
       uptime: this.formatDuration(Number(d.realtime_time || 0)),
       firmware: [d.hardware_version, d.wa_inner_version || d.cr_version].filter(Boolean).join(' / ') || 'غير متاح',
-      antennaStatus: d.ex_antenna_status || 'حسب قراءة الفيرموير',
+      antennaStatus: d.ex_antenna_status || 'غير متاح في هذا الفيرموير',
       downlinkRate: this.formatRate(rxRate),
       uplinkRate: this.formatRate(txRate),
       downlinkBytes: dlBytes,
@@ -300,9 +713,9 @@ class RouterClient {
       'apn_config', 'apn_mode', 'volte_status', 'ims_reg_status'
     ].join(',');
     const res = await this.goformGet(cmds);
-    if (!res.ok) return { ok: false, error: res.error };
+    if (!res.ok) return res;
 
-    const d = res.data;
+    const d = res.data || {};
     return {
       ok: true,
       isSimulation: false,
@@ -321,7 +734,7 @@ class RouterClient {
       roaming: d.simcard_roam === 'Home' ? 'لا (محلي)' : (d.simcard_roam || '--'),
       apnName: d.apn_config || '',
       apnAuth: d.apn_mode || 'none',
-      volteStatus: d.ims_reg_status || d.volte_status || 'غير متاح في هذا الفيرموير',
+      volteStatus: d.ims_reg_status || d.volte_status || 'غير مدعوم في هذا الفيرموير',
       volteEnabled: d.volte_status === '1' || d.volte_status === 'on',
       volteSupported: Boolean(d.volte_status || d.ims_reg_status)
     };
@@ -347,7 +760,7 @@ class RouterClient {
       });
     }
     if (!setMode.ok && !setBand.ok) {
-      return { ok: false, error: setMode.error || setBand.error };
+      return { ok: false, errorCode: setMode.errorCode || setBand.errorCode, error: setMode.error || setBand.error };
     }
     await new Promise((r) => setTimeout(r, 900));
     const readBack = await this.goformGet('net_select,lte_band,lte_band_lock');
@@ -447,8 +860,8 @@ class RouterClient {
     }
     const cmds = 'wifi_onoff,RadioOff,SSID1,WPAPSK1,AuthMode,Channel,HT_BW,HideSSID';
     const res = await this.goformGet(cmds);
-    if (!res.ok) return { ok: false, error: res.error };
-    const d = res.data;
+    if (!res.ok) return res;
+    const d = res.data || {};
     return {
       ok: true,
       enabled: d.RadioOff !== '1' && d.wifi_onoff !== '0',
@@ -502,7 +915,7 @@ class RouterClient {
       return { ok: true, devices: this.simulator.state.devices };
     }
     const res = await this.goformGet('station_list,lan_station_list');
-    if (!res.ok) return { ok: false, error: res.error, devices: [] };
+    if (!res.ok) return { ...res, devices: [] };
     const rawList = res.data.station_list;
     const devices = [];
     if (Array.isArray(rawList)) {
@@ -536,9 +949,16 @@ class RouterClient {
     if (this.isSimulation) {
       return { ok: true, messages: this.simulator.state.sms };
     }
-    const path = `/goform/goform_get_cmd_process?isTest=false&cmd=sms_data_total&page=0&data_per_page=20&mem_store=1&tags=10&order_by=order+by+id+desc&_=${Date.now()}`;
+    if (this.apiType === 'web_html_only') {
+      return { ok: false, errorCode: 'UNSUPPORTED_ENDPOINT', error: this.buildUnsupportedEndpointError(), messages: [] };
+    }
+    const { getPath } = this.getEndpoints();
+    const path = `${getPath}?isTest=false&cmd=sms_data_total&page=0&data_per_page=20&mem_store=1&tags=10&order_by=order+by+id+desc&_=${Date.now()}`;
     const res = await this.nativeRequest('GET', path);
-    if (!res.ok) return { ok: false, error: res.error, messages: [] };
+    this.syncSchemeFromResponse(res);
+    if (!res.ok) {
+      return { ok: false, errorCode: res.errorCode, error: res.error || 'تعذر قراءة الرسائل', messages: [] };
+    }
     try {
       const json = JSON.parse(res.body || '{}');
       const list = Array.isArray(json.messages) ? json.messages : [];
@@ -553,7 +973,7 @@ class RouterClient {
         }))
       };
     } catch (_e) {
-      return { ok: false, error: 'تعذر قراءة صندوق الرسائل من الفيرموير.', messages: [] };
+      return { ok: false, errorCode: 'INVALID_JSON', error: 'تعذر قراءة صندوق الرسائل من الفيرموير.', messages: [] };
     }
   }
 
@@ -601,13 +1021,13 @@ class RouterClient {
     }
     const cmds = 'lan_ipaddr,lan_netmask,dhcpStart,dhcpEnd,prefer_dns_manual,standby_dns_manual,firewall_enable,dmz_enable,wps_enable';
     const res = await this.goformGet(cmds);
-    if (!res.ok) return { ok: false, error: res.error };
-    const d = res.data;
+    if (!res.ok) return res;
+    const d = res.data || {};
     return {
       ok: true,
       lanIp: d.lan_ipaddr || this.routerIp,
       netmask: d.lan_netmask || '255.255.255.0',
-      dhcpRange: d.dhcpStart && d.dhcpEnd ? `${d.dhcpStart} - ${d.dhcpEnd}` : 'غير متاح',
+      dhcpRange: d.dhcpStart && d.dhcpEnd ? `${d.dhcpStart} - ${d.dhcpEnd}` : 'غير متاح في هذا الفيرموير',
       dns: [d.prefer_dns_manual, d.standby_dns_manual].filter(Boolean).join(' / ') || 'تلقائي (ISP)',
       securityFlags: `Firewall: ${d.firewall_enable || '--'} | DMZ: ${d.dmz_enable || '--'} | WPS: ${d.wps_enable || '--'}`
     };
@@ -617,21 +1037,29 @@ class RouterClient {
     if (this.isSimulation) {
       return { ok: true, message: 'تم تحديث كلمة مرور المسؤول (وضع المحاكاة).' };
     }
+    const sec = this.getSecurity();
     return this.goformSet({
       goformId: 'CHANGE_PASSWORD',
-      newPassword: window.securityManager.base64Encode(newPassword)
+      newPassword: sec ? sec.base64Encode(newPassword) : newPassword
     });
   }
 
   async getDiagnosticSnapshot() {
+    const discovery = this.getDiscovery();
+    const net = discovery ? discovery.getNetworkInfo() : null;
+    const probe = discovery && !this.isSimulation ? discovery.probeRouter(this.routerIp) : this.lastProbe;
     const status = await this.getStatus();
     const lte = await this.getLteInfo();
     const admin = await this.getAdminInfo();
     return {
       exportedAt: new Date().toISOString(),
       device: 'Yemen Telecom ZLT S25',
-      gateway: `${this.scheme}://${this.routerIp}`,
+      gateway: `${this.scheme}://${this.routerIp}${this.port > 0 ? ':' + this.port : ''}`,
+      apiType: this.apiType,
       mode: this.isSimulation ? 'simulation' : 'real_router',
+      authenticated: this.isAuthenticated,
+      networkInfo: net,
+      probeResult: probe,
       status,
       lte,
       admin
@@ -685,4 +1113,10 @@ class RouterClient {
   }
 }
 
-window.routerClient = new RouterClient();
+const routerClientInstance = new RouterClient();
+if (typeof globalThis !== 'undefined') {
+  globalThis.routerClient = routerClientInstance;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { RouterClient, ZltSimulator };
+}

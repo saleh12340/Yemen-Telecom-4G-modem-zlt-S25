@@ -26,12 +26,13 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Validate HTML/JS syntax
+      - name: Validate HTML/JS syntax and run JS tests
         run: |
           for f in app/src/main/assets/www/js/*.js; do
             node --check "$f"
             echo "Validated: $f"
           done
+          node --test tests/router-client.test.js
 
       - name: Provision CI debug keystore
         run: |

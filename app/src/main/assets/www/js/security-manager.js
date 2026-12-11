@@ -1,6 +1,8 @@
 class SecurityManager {
   hasNativeBridge() {
-    return typeof window.AndroidRouterBridge !== 'undefined' && window.AndroidRouterBridge !== null;
+    return typeof globalThis !== 'undefined' &&
+      typeof globalThis.AndroidRouterBridge !== 'undefined' &&
+      globalThis.AndroidRouterBridge !== null;
   }
 
   escapeHtml(value) {
@@ -24,15 +26,15 @@ class SecurityManager {
   }
 
   sha256Hex(text) {
-    if (this.hasNativeBridge() && typeof window.AndroidRouterBridge.sha256Hex === 'function') {
-      return window.AndroidRouterBridge.sha256Hex(String(text));
+    if (this.hasNativeBridge() && typeof globalThis.AndroidRouterBridge.sha256Hex === 'function') {
+      return globalThis.AndroidRouterBridge.sha256Hex(String(text));
     }
     return '';
   }
 
   base64Encode(text) {
-    if (this.hasNativeBridge() && typeof window.AndroidRouterBridge.base64Encode === 'function') {
-      return window.AndroidRouterBridge.base64Encode(String(text));
+    if (this.hasNativeBridge() && typeof globalThis.AndroidRouterBridge.base64Encode === 'function') {
+      return globalThis.AndroidRouterBridge.base64Encode(String(text));
     }
     try {
       return btoa(unescape(encodeURIComponent(String(text))));
@@ -41,10 +43,32 @@ class SecurityManager {
     }
   }
 
+  trustRouterCertificate(ip, fingerprintSha256) {
+    if (!this.hasNativeBridge() || typeof globalThis.AndroidRouterBridge.trustRouterCertificate !== 'function') {
+      return false;
+    }
+    try {
+      return Boolean(globalThis.AndroidRouterBridge.trustRouterCertificate(ip, fingerprintSha256));
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  clearTrustedRouterCertificate(ip) {
+    if (!this.hasNativeBridge() || typeof globalThis.AndroidRouterBridge.clearTrustedRouterCertificate !== 'function') {
+      return false;
+    }
+    try {
+      return Boolean(globalThis.AndroidRouterBridge.clearTrustedRouterCertificate(ip));
+    } catch (_e) {
+      return false;
+    }
+  }
+
   saveEncryptedProfile(ip, scheme, username, password, ssidHint, rememberPassword) {
     if (!this.hasNativeBridge()) return false;
     try {
-      return window.AndroidRouterBridge.saveProfile(
+      return globalThis.AndroidRouterBridge.saveProfile(
         ip,
         scheme,
         username,
@@ -60,7 +84,7 @@ class SecurityManager {
   getSavedProfiles() {
     if (!this.hasNativeBridge()) return [];
     try {
-      const raw = window.AndroidRouterBridge.getSavedProfiles();
+      const raw = globalThis.AndroidRouterBridge.getSavedProfiles();
       return raw ? JSON.parse(raw) : [];
     } catch (_e) {
       return [];
@@ -70,7 +94,7 @@ class SecurityManager {
   getActiveProfile() {
     if (!this.hasNativeBridge()) return null;
     try {
-      const raw = window.AndroidRouterBridge.getActiveProfile();
+      const raw = globalThis.AndroidRouterBridge.getActiveProfile();
       return raw ? JSON.parse(raw) : null;
     } catch (_e) {
       return null;
@@ -80,11 +104,17 @@ class SecurityManager {
   deleteProfile(ip) {
     if (!this.hasNativeBridge()) return false;
     try {
-      return window.AndroidRouterBridge.deleteProfile(ip);
+      return globalThis.AndroidRouterBridge.deleteProfile(ip);
     } catch (_e) {
       return false;
     }
   }
 }
 
-window.securityManager = new SecurityManager();
+const securityManagerInstance = new SecurityManager();
+if (typeof globalThis !== 'undefined') {
+  globalThis.securityManager = securityManagerInstance;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { SecurityManager };
+}

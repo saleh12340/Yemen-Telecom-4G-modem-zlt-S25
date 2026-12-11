@@ -523,7 +523,18 @@
       </div>
       <div id="auth-discovery-box" class="alert-banner info" style="margin-bottom:12px;">
         <span id="auth-discovery-status">اضغط "اكتشاف" للبحث عن بوابة الراوتر المتصل حالياً.</span>
-        <button class="btn btn-sm btn-secondary" type="button" onclick="window.runAutoDiscovery(false)">اكتشاف الشبكة</button>
+        <div id="auth-stage-summary" class="ltr-num" style="font-size:0.74rem; color:var(--text-muted); line-height:1.5;"></div>
+        <div class="alert-actions">
+          <button class="btn btn-sm btn-secondary" type="button" onclick="window.runAutoDiscovery(false)">اكتشاف وفحص الراوتر</button>
+          <button class="btn btn-sm btn-secondary" type="button" onclick="window.viewConnectionDiagnostics()">تقرير التشخيص</button>
+        </div>
+      </div>
+      <div id="auth-ssl-trust-box" class="alert-banner warning" style="display:none; margin-bottom:12px;">
+        <span>يستخدم الراوتر شهادة HTTPS محلية غير موثقة (Self-Signed).</span>
+        <span id="auth-ssl-fingerprint" class="ltr-num" style="font-size:0.72rem; word-break:break-all;"></span>
+        <div class="alert-actions">
+          <button class="btn btn-sm btn-warning" type="button" onclick="window.trustLocalRouterCert()">الوثوق بشهادة هذا الراوتر والمتابعة</button>
+        </div>
       </div>
       <div class="form-group">
         <label class="form-label" for="auth-ip">عنوان IP الراوتر</label>
