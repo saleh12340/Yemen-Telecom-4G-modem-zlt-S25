@@ -46,6 +46,7 @@ class MainActivity : ComponentActivity() {
         val credentialStore = SecureCredentialStore(applicationContext)
         nativeBridge = RouterNativeBridge(applicationContext, credentialStore)
 
+        registerWifiNetworkCallback()
         checkAndRequestPermissions()
 
         webView = WebView(this).apply {
@@ -156,14 +157,30 @@ class MainActivity : ComponentActivity() {
         if (networkCallback != null) return
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (::nativeBridge.isInitialized) {
+                    nativeBridge.onWifiNetworkAvailable(network)
+                }
                 notifyJsNetworkChanged()
             }
 
             override fun onLost(network: Network) {
+                if (::nativeBridge.isInitialized) {
+                    nativeBridge.onWifiNetworkLost(network)
+                }
                 notifyJsNetworkChanged()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    if (::nativeBridge.isInitialized) {
+                        nativeBridge.onWifiNetworkAvailable(network)
+                    }
+                    notifyJsNetworkChanged()
+                }
             }
         }
         networkCallback = cb

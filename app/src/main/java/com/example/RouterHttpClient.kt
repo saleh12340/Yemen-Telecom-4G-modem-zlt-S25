@@ -297,8 +297,8 @@ class RouterHttpClient(
 
     fun probeRouter(
         ip: String,
-        connectTimeoutMs: Int = 2500,
-        readTimeoutMs: Int = 3500,
+        connectTimeoutMs: Int = 4000,
+        readTimeoutMs: Int = 5000,
         preferredPort: Int = -1
     ): ProbeResult {
         val cleanIp = ip.trim()

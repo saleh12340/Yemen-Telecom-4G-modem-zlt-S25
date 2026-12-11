@@ -41,7 +41,31 @@ class RouterNativeBridge(
     private val sessionTrustedFingerprints = ConcurrentHashMap<String, String>()
 
     @Volatile
+    private var callbackWifiNetwork: Network? = null
+    @Volatile
     private var lastDiscoveredGateway: String = ""
+    @Volatile
+    private var lastDetectedLocalIp: String = ""
+
+    fun onWifiNetworkAvailable(network: Network) {
+        callbackWifiNetwork = network
+        try {
+            connectivityManager.bindProcessToNetwork(network)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun onWifiNetworkLost(network: Network) {
+        if (callbackWifiNetwork == network) {
+            callbackWifiNetwork = null
+            try {
+                if (connectivityManager.boundNetworkForProcess == network) {
+                    connectivityManager.bindProcessToNetwork(null)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     private val wifiTransport = object : RouterHttpClient.NetworkTransport {
         override fun openConnection(url: URL): RouterHttpClient.NetworkTransport.OpenResult {
@@ -70,10 +94,18 @@ class RouterNativeBridge(
                 } catch (_: Exception) {
                 }
             }
-            return Socket().apply {
-                soTimeout = timeoutMs
-                connect(InetSocketAddress(host, port), timeoutMs)
+            val sock = Socket()
+            // If we have a detected private LAN IP on a local Wi-Fi interface, bind socket to it so kernel routes out wlan0
+            val bindIp = lastDetectedLocalIp.takeIf { isPrivateLanIp(it) }
+            if (bindIp != null) {
+                try {
+                    sock.bind(InetSocketAddress(bindIp, 0))
+                } catch (_: Exception) {
+                }
             }
+            sock.soTimeout = timeoutMs
+            sock.connect(InetSocketAddress(host, port), timeoutMs)
+            return sock
         }
 
         override fun supportsFallbackRetry(): Boolean = findActiveWifiNetwork() != null
@@ -114,7 +146,7 @@ class RouterNativeBridge(
             val targetNetwork = wifiNetwork ?: activeNetwork
 
             val caps = targetNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
-            val isWifi = wifiNetwork != null ||
+            var isWifi = wifiNetwork != null ||
                 (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true)
             val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
 
@@ -154,15 +186,62 @@ class RouterNativeBridge(
                 }
             }
 
-            if (gatewayIp.isEmpty() && isWifi) {
+            // Always inspect DHCP info regardless of isWifi boolean
+            try {
                 @Suppress("DEPRECATION")
-                val dhcpGateway = wifiManager.dhcpInfo?.gateway ?: 0
-                if (dhcpGateway != 0) {
-                    val candidate = intToIpv4(dhcpGateway)
-                    if (isPrivateLanIp(candidate)) {
-                        gatewayIp = candidate
+                val dhcp = wifiManager.dhcpInfo
+                if (dhcp != null) {
+                    if (gatewayIp.isEmpty() && dhcp.gateway != 0) {
+                        val candidate = intToIpv4(dhcp.gateway)
+                        if (isPrivateLanIp(candidate)) {
+                            gatewayIp = candidate
+                            isWifi = true
+                        }
+                    }
+                    if (localIp.isEmpty() && dhcp.ipAddress != 0) {
+                        val candidate = intToIpv4(dhcp.ipAddress)
+                        if (isPrivateLanIp(candidate)) {
+                            localIp = candidate
+                            isWifi = true
+                        }
+                    }
+                    if (gatewayIp.isEmpty() && dhcp.serverAddress != 0) {
+                        val candidate = intToIpv4(dhcp.serverAddress)
+                        if (isPrivateLanIp(candidate)) {
+                            gatewayIp = candidate
+                            isWifi = true
+                        }
                     }
                 }
+            } catch (_: Exception) {
+            }
+
+            // Check connectionInfo for local IP and SSID
+            val ssid = resolveWifiSsid()
+            try {
+                @Suppress("DEPRECATION")
+                val cInfo = wifiManager.connectionInfo
+                if (cInfo != null && cInfo.ipAddress != 0 && localIp.isEmpty()) {
+                    val candidate = intToIpv4(cInfo.ipAddress)
+                    if (isPrivateLanIp(candidate)) {
+                        localIp = candidate
+                        isWifi = true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            // Inspect Linux NetworkInterface as deep fallback for wlan0 IP
+            if (localIp.isEmpty()) {
+                val (intfIp, isWlan) = findLocalPrivateLanIpAndType()
+                if (intfIp.isNotEmpty()) {
+                    localIp = intfIp
+                    if (isWlan) isWifi = true
+                }
+            }
+
+            if (localIp.isNotEmpty()) {
+                lastDetectedLocalIp = localIp
             }
 
             if (gatewayIp.isNotEmpty()) {
@@ -174,18 +253,18 @@ class RouterNativeBridge(
                 gatewayIp.isNotEmpty() -> gatewayIp
                 localIp.startsWith("192.168.") -> localIp.substringBeforeLast('.') + ".1"
                 localIp.startsWith("10.") -> localIp.substringBeforeLast('.') + ".1"
+                isWifi -> "192.168.0.1"
                 else -> ""
             }
 
-            val ssid = resolveWifiSsid()
             val locationGranted = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.ACCESS_FINE_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
 
-            result.put("connectedToWifi", isWifi)
+            result.put("connectedToWifi", isWifi || (ssid.isNotEmpty() && ssid != "<unknown ssid>") || localIp.isNotEmpty())
             result.put("hasInternetCapability", hasInternet)
-            result.put("wifiNetworkBound", wifiNetwork != null)
+            result.put("wifiNetworkBound", wifiNetwork != null || connectivityManager.boundNetworkForProcess != null)
             result.put("localIp", localIp)
             result.put("gatewayIp", gatewayIp)
             result.put("suggestedGateway", suggestedGateway)
@@ -455,6 +534,28 @@ class RouterNativeBridge(
     }
 
     private fun findActiveWifiNetwork(targetIp: String? = null): Network? {
+        val cbNet = callbackWifiNetwork
+        if (cbNet != null) {
+            val caps = connectivityManager.getNetworkCapabilities(cbNet)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                return cbNet
+            }
+        }
+        val boundNet = connectivityManager.boundNetworkForProcess
+        if (boundNet != null) {
+            val caps = connectivityManager.getNetworkCapabilities(boundNet)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                return boundNet
+            }
+        }
+        val activeNet = connectivityManager.activeNetwork
+        if (activeNet != null) {
+            val caps = connectivityManager.getNetworkCapabilities(activeNet)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                return activeNet
+            }
+        }
+
         @Suppress("DEPRECATION")
         val all = connectivityManager.allNetworks
         var bestNetwork: Network? = null
@@ -492,6 +593,36 @@ class RouterNativeBridge(
             }
         }
         return bestNetwork
+    }
+
+    private fun findLocalPrivateLanIpAndType(): Pair<String, Boolean> {
+        return try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return Pair("", false)
+            var foundIp = ""
+            var isWlan = false
+            for (intf in interfaces) {
+                if (intf.isLoopback || !intf.isUp) continue
+                val name = intf.name?.lowercase() ?: ""
+                val ifaceIsWlan = name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("wifi") || name.startsWith("p2p")
+                for (addr in intf.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val host = addr.hostAddress ?: ""
+                        if (isPrivateLanIp(host)) {
+                            if (ifaceIsWlan) {
+                                return Pair(host, true)
+                            }
+                            if (foundIp.isEmpty()) {
+                                foundIp = host
+                                isWlan = ifaceIsWlan
+                            }
+                        }
+                    }
+                }
+            }
+            Pair(foundIp, isWlan)
+        } catch (_: Exception) {
+            Pair("", false)
+        }
     }
 
     private fun resolveWifiSsid(): String {
