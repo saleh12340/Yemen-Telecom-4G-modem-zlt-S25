@@ -17,14 +17,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate signing secrets
+      - name: Validate release signing secrets
         env:
-          HAS_KS: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
-          HAS_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD != '' }}
+          HAS_KS: ${{ secrets.KEYSTORE_BASE64 != '' || secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.STORE_PASSWORD != '' || secrets.KEYSTORE_PASSWORD != '' }}
           HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
         run: |
           if [ "$HAS_KS" != "true" ] || [ "$HAS_STORE_PASS" != "true" ] || [ "$HAS_KEY_PASS" != "true" ]; then
-            echo "Missing GitHub Secrets: configure RELEASE_KEYSTORE_BASE64, KEYSTORE_PASSWORD, and KEY_PASSWORD in Repository Settings -> Secrets and variables -> Actions."
+            echo "Missing release signing secrets: configure KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD, and KEY_ALIAS in Repository Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
@@ -34,31 +34,55 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Provision CI debug keystore for unit test configuration
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v -keystore debug.keystore \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode release keystore outside repository
+      - name: Decode release keystore into runner temp directory
         env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'upload' }}
         run: |
-          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/upload-key.jks"
+          KEYSTORE_PATH="${{ runner.temp }}/upload-key.jks"
+          printf '%s' "$KS_B64" | base64 --decode > "$KEYSTORE_PATH"
+          if [ "$KEY_ALIAS" != "upload" ]; then
+            keytool -changealias -keystore "$KEYSTORE_PATH" -alias "$KEY_ALIAS" -destalias upload -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD"
+          fi
 
       - name: Run tests and build signed Release APK
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/upload-key.jks
-          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease :app:lintVitalRelease --no-daemon
 
-      - name: Verify Release APK signature
+      - name: Verify Release APK signature and metadata
         run: |
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$RELEASE_APK"
           APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
-          "$APKSIGNER" verify --verbose app/build/outputs/apk/release/app-release.apk
-          ls -lh app/build/outputs/apk/release/app-release.apk
+          AAPT2=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name aapt2 | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose "$RELEASE_APK"
+          "$AAPT2" dump badging "$RELEASE_APK" | head -n 5
+          ls -lh "$RELEASE_APK"
 
       - name: Clean up temporary keystore
         if: always()
