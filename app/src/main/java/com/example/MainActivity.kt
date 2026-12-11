@@ -25,7 +25,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var nativeBridge: RouterNativeBridge
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -139,8 +138,24 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiRequestCallback: ConnectivityManager.NetworkCallback? = null
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
     override fun onDestroy() {
-        networkCallback?.let {
+        wifiNetworkCallback?.let {
+            try {
+                connectivityManager.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        wifiRequestCallback?.let {
+            try {
+                connectivityManager.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        defaultNetworkCallback?.let {
             try {
                 connectivityManager.unregisterNetworkCallback(it)
             } catch (_: Exception) {
@@ -154,12 +169,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun registerWifiNetworkCallback() {
-        if (networkCallback != null) return
-        val request = NetworkRequest.Builder()
+        if (wifiNetworkCallback != null) return
+
+        val wifiRequest = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        val cb = object : ConnectivityManager.NetworkCallback() {
+
+        val wifiCb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (::nativeBridge.isInitialized) {
                     nativeBridge.onWifiNetworkAvailable(network)
@@ -183,9 +200,53 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        networkCallback = cb
+        wifiNetworkCallback = wifiCb
         try {
-            connectivityManager.registerNetworkCallback(request, cb)
+            connectivityManager.registerNetworkCallback(wifiRequest, wifiCb)
+        } catch (_: Exception) {
+        }
+
+        // Active requestNetwork to retain Wi-Fi link when mobile data is primary
+        val reqCb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (::nativeBridge.isInitialized) {
+                    nativeBridge.onWifiNetworkAvailable(network)
+                }
+                notifyJsNetworkChanged()
+            }
+
+            override fun onLost(network: Network) {
+                if (::nativeBridge.isInitialized) {
+                    nativeBridge.onWifiNetworkLost(network)
+                }
+                notifyJsNetworkChanged()
+            }
+        }
+        wifiRequestCallback = reqCb
+        try {
+            connectivityManager.requestNetwork(wifiRequest, reqCb)
+        } catch (_: Exception) {
+        }
+
+        // Track default active network without altering device defaults
+        try {
+            val defCb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (::nativeBridge.isInitialized) {
+                        nativeBridge.onDefaultNetworkChanged(network)
+                    }
+                    notifyJsNetworkChanged()
+                }
+
+                override fun onLost(network: Network) {
+                    if (::nativeBridge.isInitialized) {
+                        nativeBridge.onDefaultNetworkChanged(null)
+                    }
+                    notifyJsNetworkChanged()
+                }
+            }
+            defaultNetworkCallback = defCb
+            connectivityManager.registerDefaultNetworkCallback(defCb)
         } catch (_: Exception) {
         }
     }

@@ -5,26 +5,29 @@ class RouterDiscovery {
 
   getNetworkInfo() {
     const sec = this.getSecurityManager();
+    const defaultInfo = {
+      connectedToWifi: false,
+      wifiNetworkAvailable: false,
+      wifiConnected: false,
+      mobileDataAvailable: false,
+      defaultActiveNetwork: 'none',
+      routerWifiNetworkSelected: false,
+      routerRequestNetworkBindingStatus: 'default_unbound',
+      routerGateway: '192.168.0.1',
+      localRouterReachability: false,
+      suggestedGateway: '192.168.0.1',
+      gatewayIp: '',
+      ssid: '',
+      localIp: ''
+    };
     if (!sec || !sec.hasNativeBridge()) {
-      return {
-        connectedToWifi: false,
-        suggestedGateway: '192.168.0.1',
-        gatewayIp: '',
-        ssid: '',
-        localIp: ''
-      };
+      return defaultInfo;
     }
     try {
       const raw = globalThis.AndroidRouterBridge.getNetworkInfo();
-      return JSON.parse(raw);
+      return Object.assign({}, defaultInfo, JSON.parse(raw));
     } catch (_e) {
-      return {
-        connectedToWifi: false,
-        suggestedGateway: '',
-        gatewayIp: '',
-        ssid: '',
-        localIp: ''
-      };
+      return defaultInfo;
     }
   }
 

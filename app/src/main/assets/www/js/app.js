@@ -52,7 +52,86 @@ function populateAppInfo() {
     } catch (_e) {
     }
   }
+  populateNetworkDiagnostics();
 }
+
+function populateNetworkDiagnostics() {
+  const discovery = window.routerDiscovery;
+  if (!discovery) return;
+  const net = discovery.getNetworkInfo();
+
+  const wifiEl = document.getElementById('diag-wifi-status');
+  const mobEl = document.getElementById('diag-mobile-status');
+  const defEl = document.getElementById('diag-default-net');
+  const bindEl = document.getElementById('diag-binding-status');
+  const gwEl = document.getElementById('diag-gateway-ip');
+  const reachEl = document.getElementById('diag-reachability');
+
+  if (wifiEl) {
+    if (net.wifiConnected) {
+      const label = net.ssid ? net.ssid : (net.localIp || 'Wi-Fi');
+      wifiEl.innerHTML = `<span class="badge success">متصل (${label})</span>`;
+    } else if (net.wifiNetworkAvailable) {
+      wifiEl.innerHTML = '<span class="badge warning">متوفرة (غير متصل)</span>';
+    } else {
+      wifiEl.innerHTML = '<span class="badge danger">غير متصل</span>';
+    }
+  }
+
+  if (mobEl) {
+    if (net.mobileDataAvailable) {
+      mobEl.innerHTML = '<span class="badge success">مفعلة ومتوفرة (Cellular Active)</span>';
+    } else {
+      mobEl.innerHTML = '<span class="badge neutral">معطلة أو غير متوفرة</span>';
+    }
+  }
+
+  if (defEl) {
+    const netName = net.defaultActiveNetwork === 'cellular' ? 'بيانات الهاتف (Cellular)' :
+                    net.defaultActiveNetwork === 'wifi' ? 'واي فاي (Wi-Fi)' :
+                    (net.defaultActiveNetwork || 'غير محدد');
+    defEl.innerText = netName;
+  }
+
+  if (bindEl) {
+    if (net.routerRequestNetworkBindingStatus === 'wifi_network_bound') {
+      bindEl.innerHTML = '<span class="badge success">مربوط بشبكة الواي فاي (Wi-Fi Network Bound)</span>';
+    } else if (net.routerRequestNetworkBindingStatus === 'interface_socket_bound') {
+      bindEl.innerHTML = '<span class="badge warning">مربوط بواجهة wlan0 المحلية</span>';
+    } else {
+      bindEl.innerHTML = '<span class="badge neutral">افتراضي (غير مقيد)</span>';
+    }
+  }
+
+  if (gwEl) {
+    gwEl.innerText = net.routerGateway || net.gatewayIp || net.suggestedGateway || '192.168.0.1';
+  }
+
+  if (reachEl) {
+    if (net.localRouterReachability) {
+      reachEl.innerHTML = '<span class="badge success">متاح وقابل للوصول (Reachable)</span>';
+    } else {
+      reachEl.innerHTML = '<span class="badge warning">غير مؤكد / جارٍ الفحص</span>';
+    }
+  }
+}
+
+window.exportFullDiagnostics = async () => {
+  try {
+    const snapshot = await window.routerClient.getDiagnosticSnapshot();
+    const jsonStr = JSON.stringify(snapshot, null, 2);
+    if (window.securityManager.hasNativeBridge() && typeof window.AndroidRouterBridge.exportBackupText === 'function') {
+      const fileName = `zlt_s25_diagnostics_${new Date().toISOString().slice(0, 10)}.json`;
+      window.AndroidRouterBridge.exportBackupText(fileName, jsonStr);
+      showToast('تم فتح مشاركة التقرير التشخيصي للشبكة');
+    } else {
+      navigator.clipboard?.writeText(jsonStr);
+      showToast('تم نسخ التقرير التشخيصي للحافظة');
+    }
+  } catch (e) {
+    showToast('تعذر تصدير التقرير: ' + (e.message || 'خطأ'));
+  }
+};
 
 function restartAutoRefresh() {
   if (refreshTimer) {
@@ -116,7 +195,10 @@ async function loadSectionData(sectionId) {
   else if (sectionId === 'sms') await window.loadSmsData();
   else if (sectionId === 'usage') await loadUsageData();
   else if (sectionId === 'admin') await loadAdminData();
-  else if (sectionId === 'settings') renderSavedProfiles();
+  else if (sectionId === 'settings') {
+    renderSavedProfiles();
+    populateNetworkDiagnostics();
+  }
 }
 
 function syncGatewaySettingsInputs() {
@@ -928,9 +1010,10 @@ window.resolveConfirm = (accepted) => {
 window.onNetworkStateChanged = () => {
   if (!window.routerClient.isSimulation) {
     const net = window.routerDiscovery.getNetworkInfo();
-    if (net.connectedToWifi && net.gatewayIp) {
+    const targetGateway = net.gatewayIp || net.suggestedGateway;
+    if (net.connectedToWifi && targetGateway) {
       window.routerClient.setTarget(
-        net.gatewayIp,
+        targetGateway,
         window.routerClient.scheme,
         null,
         window.routerClient.port
@@ -938,6 +1021,7 @@ window.onNetworkStateChanged = () => {
     }
     refreshDashboardData();
   }
+  populateNetworkDiagnostics();
 };
 
 window.handleNativeBack = () => {

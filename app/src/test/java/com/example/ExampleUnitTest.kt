@@ -346,6 +346,45 @@ class ExampleUnitTest {
     }
   }
 
+  @Test
+  fun networkTransport_recordsWifiNetworkBoundTransportLabel() {
+    val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+    server.createContext("/status") { ex ->
+      val body = "{\"wa_inner_version\":\"V3T/512M\"}".toByteArray(StandardCharsets.UTF_8)
+      ex.sendResponseHeaders(200, body.size.toLong())
+      ex.responseBody.use { it.write(body) }
+    }
+    server.start()
+    try {
+      val wifiTransport = object : RouterHttpClient.NetworkTransport {
+        override fun openConnection(url: URL): RouterHttpClient.NetworkTransport.OpenResult {
+          return RouterHttpClient.NetworkTransport.OpenResult(
+            url.openConnection() as HttpURLConnection,
+            "wifi_network_bound"
+          )
+        }
+
+        override fun createSocket(host: String, port: Int, timeoutMs: Int): Socket =
+          Socket().apply { connect(InetSocketAddress(host, port), timeoutMs) }
+      }
+      val client = RouterHttpClient(
+        transport = wifiTransport,
+        hostValidator = { it == "127.0.0.1" }
+      )
+      val res = client.executeHttp(
+        method = "GET",
+        ip = "127.0.0.1",
+        scheme = "http",
+        path = "/status",
+        explicitPort = server.address.port
+      )
+      assertTrue(res.ok)
+      assertEquals("wifi_network_bound", res.transportUsed)
+    } finally {
+      server.stop(0)
+    }
+  }
+
   private fun createEphemeralSelfSignedSslContext(): Pair<File, SSLContext> {
     val ksFile = File.createTempFile("zlt-test-cert-", ".p12")
     ksFile.delete()

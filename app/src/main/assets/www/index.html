@@ -463,6 +463,21 @@
       </div>
 
       <div class="card">
+        <div class="card-title">حالة الشبكة والاتصال المزدوج (Wi-Fi &amp; بيانات الهاتف)</div>
+        <table class="info-table">
+          <tr><th>شبكة الواي فاي (Wi-Fi)</th><td id="diag-wifi-status">--</td></tr>
+          <tr><th>بيانات الهاتف (Mobile Data)</th><td id="diag-mobile-status">--</td></tr>
+          <tr><th>الشبكة الافتراضية للجهاز</th><td id="diag-default-net" class="ltr-num">--</td></tr>
+          <tr><th>ربط مسار اتصالات الراوتر</th><td id="diag-binding-status" class="ltr-num">--</td></tr>
+          <tr><th>بوابة الراوتر المكتشفة</th><td id="diag-gateway-ip" class="ltr-num">--</td></tr>
+          <tr><th>إمكانية الوصول للبوابة</th><td id="diag-reachability">--</td></tr>
+        </table>
+        <div style="margin-top:10px;">
+          <button class="btn btn-sm btn-secondary" type="button" onclick="window.exportFullDiagnostics()">تصدير تقرير الشبكة والتشخيص</button>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-title">معلومات التطبيق</div>
         <table class="info-table">
           <tr><th>اسم التطبيق</th><td>إدارة ZLT S25</td></tr>
