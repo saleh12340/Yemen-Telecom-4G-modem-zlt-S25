@@ -1,0 +1,6 @@
+{
+  "name": "ZLT S25 Router Manager",
+  "description": "Lightweight Arabic Android management application for Yemen Telecom ZLT S25 4G LTE Router",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

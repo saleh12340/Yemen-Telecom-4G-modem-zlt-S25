@@ -1,0 +1,788 @@
+let currentSection = 'home';
+let refreshTimer = null;
+let confirmResolver = null;
+
+document.addEventListener('DOMContentLoaded', () => {
+  initializeApp();
+});
+
+async function initializeApp() {
+  const savedTheme = window.storageManager.get('theme', 'light');
+  if (savedTheme === 'dark') {
+    document.documentElement.setAttribute('data-theme', 'dark');
+  }
+
+  // Load encrypted active profile if present
+  const activeProfile = window.securityManager.getActiveProfile();
+  if (activeProfile && activeProfile.ip) {
+    window.routerClient.setTarget(activeProfile.ip, activeProfile.scheme || 'http');
+    const authIp = document.getElementById('auth-ip');
+    const authUser = document.getElementById('auth-user');
+    const authPass = document.getElementById('auth-pass');
+    if (authIp) authIp.value = activeProfile.ip;
+    if (authUser) authUser.value = activeProfile.username || 'admin';
+    if (authPass && activeProfile.password) authPass.value = activeProfile.password;
+  }
+
+  setupNavigation();
+  setupSettingsHandlers();
+  populateAppInfo();
+  renderSavedProfiles();
+
+  // Auto-discover network on launch if in Real Router Mode
+  if (!window.routerClient.isSimulation) {
+    const net = window.routerDiscovery.getNetworkInfo();
+    if (net.gatewayIp) {
+      window.routerClient.setTarget(net.gatewayIp, window.routerClient.scheme);
+    }
+  }
+
+  await refreshDashboardData();
+  restartAutoRefresh();
+}
+
+function populateAppInfo() {
+  if (window.securityManager.hasNativeBridge()) {
+    try {
+      const info = JSON.parse(window.AndroidRouterBridge.getAppInfo());
+      const vEl = document.getElementById('app-version-label');
+      const sdkEl = document.getElementById('app-android-sdk');
+      if (vEl) vEl.innerText = `${info.versionName} (${info.versionCode})`;
+      if (sdkEl) sdkEl.innerText = `Android API ${info.androidSdk} (${info.deviceModel})`;
+    } catch (_e) {
+    }
+  }
+}
+
+function restartAutoRefresh() {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+  const intervalMs = Number(window.storageManager.get('refresh_interval', 10000));
+  if (intervalMs > 0) {
+    refreshTimer = setInterval(() => {
+      if (currentSection === 'home') refreshDashboardData();
+      else if (currentSection === 'signal') loadSignalAnalysis();
+    }, intervalMs);
+  }
+}
+
+function setupNavigation() {
+  const navItems = document.querySelectorAll('.nav-item');
+  navItems.forEach((item) => {
+    item.addEventListener('click', () => {
+      const target = item.getAttribute('data-target');
+      switchSection(target);
+    });
+  });
+
+  const themeBtn = document.getElementById('theme-toggle-btn');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', () => {
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      const next = isDark ? 'light' : 'dark';
+      if (next === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+      else document.documentElement.removeAttribute('data-theme');
+      window.storageManager.set('theme', next);
+      if (currentSection === 'signal') loadSignalAnalysis();
+      if (currentSection === 'usage') loadUsageData();
+    });
+  }
+}
+
+function switchSection(sectionId) {
+  currentSection = sectionId;
+  document.querySelectorAll('.nav-item').forEach((el) => el.classList.remove('active'));
+  document.querySelectorAll('.section').forEach((el) => el.classList.remove('active'));
+
+  const activeNav = document.querySelector(`.nav-item[data-target="${sectionId}"]`);
+  const activeSec = document.getElementById(`sec-${sectionId}`);
+  if (activeNav) {
+    activeNav.classList.add('active');
+    activeNav.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }
+  if (activeSec) activeSec.classList.add('active');
+
+  loadSectionData(sectionId);
+}
+
+async function loadSectionData(sectionId) {
+  if (sectionId === 'home') await refreshDashboardData();
+  else if (sectionId === 'lte') await loadLteData();
+  else if (sectionId === 'wifi') await loadWifiData();
+  else if (sectionId === 'devices') await window.loadDevicesData();
+  else if (sectionId === 'signal') await loadSignalAnalysis();
+  else if (sectionId === 'sms') await window.loadSmsData();
+  else if (sectionId === 'usage') await loadUsageData();
+  else if (sectionId === 'admin') await loadAdminData();
+  else if (sectionId === 'settings') renderSavedProfiles();
+}
+
+function updateConnectionUi(statusObj) {
+  const badge = document.getElementById('connection-badge');
+  const badgeText = document.getElementById('connection-badge-text');
+  const banner = document.getElementById('global-status-banner');
+  const gwPill = document.getElementById('home-gateway-pill');
+  if (gwPill) gwPill.innerText = window.routerClient.routerIp;
+
+  if (window.routerClient.isSimulation) {
+    badge.className = 'badge simulated';
+    badgeText.innerText = 'وضع المحاكاة';
+    banner.style.display = 'flex';
+    banner.className = 'alert-banner warning';
+    banner.innerHTML = `
+      <span>التطبيق يعمل حالياً في <strong>وضع المحاكاة (بيانات مرجعية)</strong> ولا يعرض قراءات راوتر حقيقي.</span>
+      <div class="alert-actions">
+        <button class="btn btn-sm" type="button" onclick="window.switchToRealMode()">الاتصال بالراوتر الحقيقي</button>
+      </div>
+    `;
+    return;
+  }
+
+  if (statusObj && statusObj.ok) {
+    badge.className = 'badge connected';
+    badgeText.innerText = 'راوتر حقيقي متصل';
+    banner.style.display = 'none';
+  } else {
+    badge.className = 'badge disconnected';
+    badgeText.innerText = 'غير متصل بالراوتر';
+    banner.style.display = 'flex';
+    banner.className = 'alert-banner danger';
+    const errMsg = window.securityManager.escapeHtml(statusObj?.error || 'تعذر الاتصال براوتر ZLT S25 على الشبكة المحلية.');
+    banner.innerHTML = `
+      <span>${errMsg}</span>
+      <div class="alert-actions">
+        <button class="btn btn-sm" type="button" onclick="window.manualRefresh()">إعادة المحاولة</button>
+        <button class="btn btn-sm btn-secondary" type="button" onclick="window.openAuthModal()">تسجيل الدخول / الاكتشاف</button>
+        <button class="btn btn-sm btn-warning" type="button" onclick="window.enableSimulationMode()">تشغيل وضع المحاكاة</button>
+      </div>
+    `;
+  }
+}
+
+async function refreshDashboardData() {
+  const status = await window.routerClient.getStatus();
+  updateConnectionUi(status);
+
+  if (!status || !status.ok) {
+    ['stat-router-link', 'stat-ipv4-status', 'stat-sim', 'stat-operator', 'stat-mode', 'stat-wan-ip', 'stat-dns', 'stat-uptime', 'stat-firmware', 'stat-antenna', 'stat-dl', 'stat-ul', 'stat-dl-total', 'stat-ul-total', 'stat-total-data']
+      .forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.innerText = '--';
+      });
+    return;
+  }
+
+  document.getElementById('stat-router-link').innerText = status.isSimulation ? 'محاكاة نشطة' : 'متصل بالبوابة';
+  document.getElementById('stat-ipv4-status').innerText = status.ipv4Status;
+  document.getElementById('stat-sim').innerText = status.simStatus;
+  document.getElementById('stat-operator').innerText = status.operator;
+  document.getElementById('stat-mode').innerText = status.networkMode;
+  document.getElementById('stat-wan-ip').innerText = status.wanIp;
+  document.getElementById('stat-dns').innerText = status.dns;
+  document.getElementById('stat-uptime').innerText = status.uptime;
+  document.getElementById('stat-firmware').innerText = status.firmware;
+  document.getElementById('stat-antenna').innerText = status.antennaStatus;
+
+  document.getElementById('stat-dl').innerText = status.downlinkRate;
+  document.getElementById('stat-ul').innerText = status.uplinkRate;
+  document.getElementById('stat-dl-total').innerText = window.routerClient.formatBytes(status.downlinkBytes);
+  document.getElementById('stat-ul-total').innerText = window.routerClient.formatBytes(status.uplinkBytes);
+  document.getElementById('stat-total-data').innerText = window.routerClient.formatBytes(status.totalBytes);
+
+  const today = new Date().toISOString().slice(0, 10);
+  const totalGb = (status.totalBytes || 0) / (1024 * 1024 * 1024);
+  window.storageManager.recordDailyUsage(today, totalGb);
+}
+
+async function loadLteData() {
+  const lte = await window.routerClient.getLteInfo();
+  if (!lte || !lte.ok) {
+    showToast(lte?.error || 'تعذر قراءة بيانات LTE');
+    return;
+  }
+  document.getElementById('lte-active-band-badge').innerText = lte.activeBand;
+  document.getElementById('lte-band').innerText = lte.activeBand;
+  document.getElementById('lte-configured-band').innerText = lte.configuredBand === 'auto' ? 'تلقائي' : `Band ${lte.configuredBand}`;
+  document.getElementById('lte-rsrp').innerText = lte.rsrp !== '--' ? `${lte.rsrp} dBm` : '--';
+  document.getElementById('lte-rsrq').innerText = lte.rsrq !== '--' ? `${lte.rsrq} dB` : '--';
+  document.getElementById('lte-sinr').innerText = lte.sinr !== '--' ? `${lte.sinr} dB` : '--';
+  document.getElementById('lte-rssi').innerText = lte.rssi !== '--' ? `${lte.rssi} dBm` : '--';
+  document.getElementById('lte-cellid').innerText = lte.cellId;
+  document.getElementById('lte-pci').innerText = lte.pci;
+  document.getElementById('lte-mcs-cqi').innerText = `${lte.mcs} / ${lte.cqi}`;
+  document.getElementById('lte-roaming').innerText = lte.roaming;
+
+  document.getElementById('apn-name').value = lte.apnName || '';
+  document.getElementById('apn-auth').value = lte.apnAuth || 'none';
+  document.getElementById('volte-status-text').innerText = lte.volteStatus;
+  const volteToggle = document.getElementById('volte-toggle');
+  volteToggle.checked = Boolean(lte.volteEnabled);
+  volteToggle.disabled = !lte.volteSupported;
+}
+
+async function loadWifiData() {
+  const wifi = await window.routerClient.getWifiSettings();
+  if (!wifi || !wifi.ok) {
+    showToast(wifi?.error || 'تعذر جلب إعدادات Wi-Fi');
+    return;
+  }
+  document.getElementById('wifi-enabled').checked = wifi.enabled;
+  document.getElementById('wifi-broadcast').checked = wifi.broadcast;
+  document.getElementById('wifi-ssid').value = wifi.ssid;
+  document.getElementById('wifi-pass').value = wifi.password;
+  document.getElementById('wifi-security').value = wifi.security;
+  document.getElementById('wifi-channel').value = wifi.channel;
+  document.getElementById('wifi-bandwidth').value = wifi.bandwidth;
+}
+
+window.loadDevicesData = async () => {
+  const res = await window.routerClient.getConnectedDevices();
+  const listEl = document.getElementById('devices-list');
+  const countEl = document.getElementById('device-count-badge');
+  if (!res.ok) {
+    countEl.innerText = '0 / 32';
+    listEl.innerHTML = `<p style="color:var(--text-muted); font-size:0.84rem;">${window.securityManager.escapeHtml(res.error || 'تعذر جلب قائمة الأجهزة')}</p>`;
+    return;
+  }
+  const devices = res.devices || [];
+  countEl.innerText = `${devices.length} / 32`;
+  if (devices.length === 0) {
+    listEl.innerHTML = '<p style="color:var(--text-muted); font-size:0.84rem;">لا توجد أجهزة متصلة حالياً أو يتطلب تسجيل الدخول.</p>';
+    return;
+  }
+  listEl.innerHTML = devices.map((d) => {
+    const safeName = window.securityManager.escapeHtml(d.name);
+    const safeIp = window.securityManager.escapeHtml(d.ip);
+    const safeMac = window.securityManager.escapeHtml(d.mac);
+    const safeType = window.securityManager.escapeHtml(d.type);
+    const btnLabel = d.blocked ? 'إلغاء الحظر' : 'حظر';
+    return `
+      <div class="list-item">
+        <div class="list-item-main">
+          <h4>${safeName}</h4>
+          <p class="ltr-num">${safeIp} • ${safeMac} • ${safeType}</p>
+        </div>
+        <button class="btn btn-sm ${d.blocked ? 'btn-warning' : 'btn-secondary'}" type="button"
+          onclick="window.toggleDeviceBlock('${safeMac}', ${!d.blocked})">${btnLabel}</button>
+      </div>
+    `;
+  }).join('');
+};
+
+async function loadSignalAnalysis() {
+  const lte = await window.routerClient.getLteInfo();
+  if (!lte || !lte.ok) return;
+
+  const rsrpNum = parseFloat(lte.rsrp);
+  const sinrNum = parseFloat(lte.sinr);
+
+  if (!Number.isNaN(rsrpNum) && !Number.isNaN(sinrNum)) {
+    await window.storageManager.addSignalSample({
+      rsrp: rsrpNum,
+      sinr: sinrNum,
+      rsrq: parseFloat(lte.rsrq) || -12,
+      band: lte.activeBand
+    });
+  }
+
+  document.getElementById('sig-rsrp-val').innerText = !Number.isNaN(rsrpNum) ? `${rsrpNum} dBm` : '--';
+  document.getElementById('sig-sinr-val').innerText = !Number.isNaN(sinrNum) ? `${sinrNum} dB` : '--';
+  document.getElementById('sig-cell-summary').innerText = `${lte.activeBand} | CID:${lte.cellId} | PCI:${lte.pci}`;
+
+  let evalText = 'غير متاح';
+  let evalColor = 'var(--text-muted)';
+  if (!Number.isNaN(rsrpNum)) {
+    if (rsrpNum >= -85 && sinrNum >= 13) { evalText = 'ممتاز'; evalColor = 'var(--success)'; }
+    else if (rsrpNum >= -95 && sinrNum >= 5) { evalText = 'جيد'; evalColor = 'var(--primary)'; }
+    else if (rsrpNum >= -105) { evalText = 'متوسط'; evalColor = 'var(--warning)'; }
+    else { evalText = 'ضعيف'; evalColor = 'var(--danger)'; }
+  }
+  const evalEl = document.getElementById('sig-quality-eval');
+  evalEl.innerText = evalText;
+  evalEl.style.color = evalColor;
+
+  const samples = await window.storageManager.getRecentSignalSamples(20);
+  let stability = 'قيد القياس';
+  if (samples.length >= 3) {
+    const rsrps = samples.map((s) => s.rsrp);
+    const spread = Math.max(...rsrps) - Math.min(...rsrps);
+    stability = spread <= 4 ? 'مستقرة جداً' : spread <= 8 ? 'مستقرة' : 'متذبذبة';
+  }
+  document.getElementById('sig-stability-val').innerText = stability;
+
+  const canvas = document.getElementById('signal-history-canvas');
+  window.lightweightCharts.drawSignalChart(canvas, samples);
+
+  const tips = [];
+  if (!Number.isNaN(rsrpNum) && rsrpNum < -95) {
+    tips.push('• قوة الإشارة RSRP أقل من -95 dBm: يُنصح بنقل الراوتر قرب نافذة أو مكان مرتفع بعيداً عن الجدران الخرسانية.');
+  } else {
+    tips.push('• قوة الإشارة RSRP جيدة، حافظ على موضع الراوتر بعيداً عن الأجهزة المعدنية.');
+  }
+  if (!Number.isNaN(sinrNum) && sinrNum < 8) {
+    tips.push('• نسبة التشويش SINR منخفضة: جرّب تدوير الهوائيين الخارجيين بزاوية 45 درجة أو تعديل مكانهما لتحسين عزل التداخل.');
+  } else {
+    tips.push('• جودة SINR ممتازة، مما يدعم استقرار سرعة التحميل والرفع.');
+  }
+  tips.push(`• النطاق الحالي: ${lte.activeBand}. في حال بطء الشبكة يمكنك اختبار تثبيت تردد آخر مدعوم من تبويب الشبكة وLTE.`);
+  document.getElementById('signal-recommendations').innerHTML = tips.join('<br>');
+}
+
+window.loadSmsData = async () => {
+  const res = await window.routerClient.getSmsList();
+  const smsEl = document.getElementById('sms-list');
+  if (!res.ok) {
+    smsEl.innerHTML = `<p style="color:var(--text-muted); font-size:0.84rem;">${window.securityManager.escapeHtml(res.error || 'تعذر قراءة الرسائل')}</p>`;
+    return;
+  }
+  const messages = res.messages || [];
+  if (messages.length === 0) {
+    smsEl.innerHTML = '<p style="color:var(--text-muted); font-size:0.84rem;">صندوق الوارد فارغ.</p>';
+    return;
+  }
+  smsEl.innerHTML = messages.map((s) => {
+    const sender = window.securityManager.escapeHtml(s.sender);
+    const date = window.securityManager.escapeHtml(s.date);
+    const content = window.securityManager.escapeHtml(s.content);
+    const id = window.securityManager.escapeHtml(s.id);
+    return `
+      <div class="list-item">
+        <div class="list-item-main">
+          <h4>${sender} <span class="ltr-num" style="font-size:0.72rem; color:var(--text-muted); font-weight:400;">(${date})</span></h4>
+          <p style="color:var(--text-main); margin-top:3px;">${content}</p>
+        </div>
+        <button class="icon-btn" type="button" aria-label="حذف الرسالة" onclick="window.deleteSmsMessage('${id}')">🗑</button>
+      </div>
+    `;
+  }).join('');
+};
+
+async function loadUsageData() {
+  const status = await window.routerClient.getStatus();
+  const totalGb = status && status.ok ? (status.totalBytes || 0) / (1024 * 1024 * 1024) : 0;
+  const history = await window.storageManager.getUsageHistory(7);
+
+  document.getElementById('usage-daily').innerText = status && status.ok ? `${totalGb.toFixed(2)} GB` : '--';
+  const weeklySum = history.reduce((acc, row) => acc + (Number(row.totalGb) || 0), 0);
+  document.getElementById('usage-weekly').innerText = history.length ? `${weeklySum.toFixed(2)} GB` : '--';
+  document.getElementById('usage-monthly').innerText = status && status.ok ? window.routerClient.formatBytes(status.totalBytes) : '--';
+  document.getElementById('usage-total').innerText = status && status.ok ? window.routerClient.formatBytes(status.totalBytes) : '--';
+
+  const alertGb = Number(window.storageManager.get('usage_alert_gb', 100));
+  document.getElementById('usage-alert-gb').value = alertGb;
+  const alertStatusEl = document.getElementById('usage-alert-status');
+  if (status && status.ok && totalGb >= alertGb) {
+    alertStatusEl.innerText = `تنبيه: تجاوز الاستهلاك الحد المحدد (${alertGb} GB)!`;
+    alertStatusEl.style.color = 'var(--danger)';
+  } else {
+    alertStatusEl.innerText = `سيتم تنبيهك عند وصول الاستهلاك إلى ${alertGb} GB.`;
+    alertStatusEl.style.color = 'var(--text-muted)';
+  }
+
+  const canvas = document.getElementById('usage-history-canvas');
+  window.lightweightCharts.drawUsageChart(canvas, history);
+}
+
+async function loadAdminData() {
+  const admin = await window.routerClient.getAdminInfo();
+  if (!admin || !admin.ok) return;
+  document.getElementById('admin-lan-ip').innerText = admin.lanIp;
+  document.getElementById('admin-netmask').innerText = admin.netmask;
+  document.getElementById('admin-dhcp-range').innerText = admin.dhcpRange;
+  document.getElementById('admin-dns').innerText = admin.dns;
+  document.getElementById('admin-sec-flags').innerText = admin.securityFlags;
+}
+
+function setupSettingsHandlers() {
+  const ipInput = document.getElementById('settings-ip-input');
+  const simToggle = document.getElementById('settings-sim-toggle');
+  const schemeSelect = document.getElementById('settings-scheme-select');
+  const refreshSelect = document.getElementById('settings-refresh-select');
+
+  if (ipInput) ipInput.value = window.routerClient.routerIp;
+  if (simToggle) simToggle.checked = window.routerClient.isSimulation;
+  if (schemeSelect) schemeSelect.value = window.routerClient.scheme;
+  if (refreshSelect) refreshSelect.value = String(window.storageManager.get('refresh_interval', 10000));
+
+  const saveBtn = document.getElementById('save-settings-btn');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', async () => {
+      const targetIp = (ipInput.value || '').trim();
+      if (!simToggle.checked && !window.securityManager.isValidPrivateIp(targetIp)) {
+        showToast('أدخل عنوان IP محلي صحيح مثل 192.168.0.1');
+        return;
+      }
+      window.routerClient.setTarget(targetIp || '192.168.0.1', schemeSelect.value);
+      window.routerClient.setMode(simToggle.checked);
+      window.storageManager.set('refresh_interval', Number(refreshSelect.value));
+      restartAutoRefresh();
+      showToast('تم حفظ الإعدادات');
+      await refreshDashboardData();
+    });
+  }
+}
+
+function renderSavedProfiles() {
+  const container = document.getElementById('saved-profiles-list');
+  if (!container) return;
+  const profiles = window.securityManager.getSavedProfiles();
+  if (!profiles || profiles.length === 0) {
+    container.innerHTML = '<p style="font-size:0.8rem; color:var(--text-muted);">لا توجد ملفات اتصال محفوظة بعد.</p>';
+    return;
+  }
+  container.innerHTML = profiles.map((p) => {
+    const ip = window.securityManager.escapeHtml(p.ip);
+    const user = window.securityManager.escapeHtml(p.username || 'admin');
+    const ssid = window.securityManager.escapeHtml(p.ssidHint || 'شبكة محلية');
+    return `
+      <div class="list-item">
+        <div class="list-item-main">
+          <h4 class="ltr-num">${ip}</h4>
+          <p>${user} • ${ssid}</p>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button class="btn btn-sm btn-secondary" type="button" onclick="window.useSavedProfile('${ip}')">اتصال</button>
+          <button class="icon-btn" type="button" onclick="window.deleteSavedProfile('${ip}')" aria-label="حذف الملف">🗑</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+/* Global Action Handlers */
+window.manualRefresh = async () => {
+  await loadSectionData(currentSection);
+  showToast('تم تحديث البيانات');
+};
+
+window.switchToRealMode = async () => {
+  window.routerClient.setMode(false);
+  const simToggle = document.getElementById('settings-sim-toggle');
+  if (simToggle) simToggle.checked = false;
+  await refreshDashboardData();
+};
+
+window.enableSimulationMode = async () => {
+  window.routerClient.setMode(true);
+  const simToggle = document.getElementById('settings-sim-toggle');
+  if (simToggle) simToggle.checked = true;
+  await refreshDashboardData();
+};
+
+window.runAutoDiscovery = async (fromSettings) => {
+  const manual = document.getElementById(fromSettings ? 'settings-ip-input' : 'auth-ip')?.value || '';
+  const result = window.routerDiscovery.discoverAndProbe(manual);
+  const statusEl = document.getElementById('auth-discovery-status');
+  if (result.found) {
+    window.routerClient.setTarget(result.ip, result.scheme || 'http');
+    document.getElementById('settings-ip-input').value = result.ip;
+    document.getElementById('auth-ip').value = result.ip;
+    if (statusEl) statusEl.innerText = `تم اكتشاف الراوتر على ${result.ip} (${result.scheme.toUpperCase()})`;
+    showToast(`تم اكتشاف البوابة: ${result.ip}`);
+  } else {
+    if (result.ip) {
+      document.getElementById('settings-ip-input').value = result.ip;
+      document.getElementById('auth-ip').value = result.ip;
+    }
+    if (statusEl) statusEl.innerText = result.error || 'تعذر العثور على راوتر ZLT S25.';
+    showToast(result.error || 'لم يتم اكتشاف الراوتر');
+  }
+};
+
+window.openAuthModal = () => {
+  document.getElementById('auth-ip').value = window.routerClient.routerIp;
+  document.getElementById('auth-error-msg').style.display = 'none';
+  document.getElementById('auth-logout-btn').style.display = window.routerClient.isAuthenticated ? 'inline-flex' : 'none';
+  document.getElementById('auth-modal').classList.add('open');
+};
+
+window.closeModal = (id) => {
+  document.getElementById(id)?.classList.remove('open');
+};
+
+window.togglePasswordVisibility = (inputId) => {
+  const input = document.getElementById(inputId);
+  if (input) input.type = input.type === 'password' ? 'text' : 'password';
+};
+
+window.submitRouterLogin = async () => {
+  const ip = document.getElementById('auth-ip').value.trim();
+  const user = document.getElementById('auth-user').value.trim() || 'admin';
+  const pass = document.getElementById('auth-pass').value;
+  const remember = document.getElementById('auth-remember').checked;
+  const errEl = document.getElementById('auth-error-msg');
+
+  if (!window.securityManager.isValidPrivateIp(ip)) {
+    errEl.innerText = 'أدخل عنوان IP محلي صحيح (مثل 192.168.0.1)';
+    errEl.style.display = 'block';
+    return;
+  }
+
+  window.routerClient.setMode(false);
+  window.routerClient.setTarget(ip, document.getElementById('settings-scheme-select')?.value || 'http');
+  document.getElementById('settings-sim-toggle').checked = false;
+  document.getElementById('settings-ip-input').value = ip;
+
+  const btn = document.getElementById('auth-submit-btn');
+  btn.disabled = true;
+  btn.innerText = 'جاري المصادقة...';
+  errEl.style.display = 'none';
+
+  const res = await window.routerClient.login(user, pass);
+  btn.disabled = false;
+  btn.innerText = 'تسجيل الدخول الحقيقي';
+
+  if (res.ok) {
+    const net = window.routerDiscovery.getNetworkInfo();
+    window.securityManager.saveEncryptedProfile(ip, window.routerClient.scheme, user, pass, net.ssid || '', remember);
+    renderSavedProfiles();
+    window.closeModal('auth-modal');
+    showToast('تم تسجيل الدخول بالراوتر بنجاح');
+    await refreshDashboardData();
+  } else {
+    errEl.innerText = res.error || 'فشل تسجيل الدخول.';
+    errEl.style.display = 'block';
+  }
+};
+
+window.logoutRouter = async () => {
+  await window.routerClient.logout();
+  window.closeModal('auth-modal');
+  showToast('تم تسجيل الخروج بأمان');
+  await refreshDashboardData();
+};
+
+window.useSavedProfile = async (ip) => {
+  const profiles = window.securityManager.getSavedProfiles();
+  const found = profiles.find((p) => p.ip === ip);
+  if (!found) return;
+  window.routerClient.setTarget(found.ip, found.scheme || 'http');
+  window.routerClient.setMode(false);
+  document.getElementById('settings-ip-input').value = found.ip;
+  document.getElementById('settings-sim-toggle').checked = false;
+  if (found.password) {
+    const res = await window.routerClient.login(found.username || 'admin', found.password);
+    showToast(res.ok ? 'تمت إعادة الاتصال وتسجيل الدخول' : (res.error || 'تعذر تسجيل الدخول'));
+  } else {
+    window.openAuthModal();
+  }
+  await refreshDashboardData();
+};
+
+window.deleteSavedProfile = (ip) => {
+  window.securityManager.deleteProfile(ip);
+  renderSavedProfiles();
+  showToast('تم حذف ملف الاتصال');
+};
+
+window.applyLteSettings = async () => {
+  const mode = document.getElementById('net-mode-select').value;
+  const band = document.getElementById('band-select').value;
+  const confirmed = await askConfirmation('قد ينقطع اتصال الإنترنت مؤقتاً أثناء تطبيق إعدادات الشبكة وتثبيت التردد. هل تريد المتابعة؟');
+  if (!confirmed) return;
+  const res = await window.routerClient.applyLteSettings(mode, band);
+  showToast(res.ok ? (res.message || 'تم التطبيق') : (res.error || 'فشل تطبيق الإعدادات'));
+  await loadLteData();
+};
+
+window.resetLteAuto = async () => {
+  document.getElementById('net-mode-select').value = 'auto';
+  document.getElementById('band-select').value = 'auto';
+  const res = await window.routerClient.applyLteSettings('auto', 'auto');
+  showToast(res.ok ? 'تمت إعادة الشبكة للوضع التلقائي' : (res.error || 'فشل التعديل'));
+  await loadLteData();
+};
+
+window.reconnectWan = async () => {
+  const res = await window.routerClient.reconnectWan();
+  showToast(res.ok ? 'تمت إعادة ربط الشبكة' : (res.error || 'فشلت إعادة الربط'));
+  await refreshDashboardData();
+};
+
+window.saveApnSettings = async () => {
+  const apn = document.getElementById('apn-name').value.trim();
+  const auth = document.getElementById('apn-auth').value;
+  if (!apn) {
+    showToast('أدخل اسم APN أولاً');
+    return;
+  }
+  const confirmed = await askConfirmation(`هل تريد حفظ نقطة الوصول (${apn})؟ قد ينقطع الاتصال مؤقتاً.`);
+  if (!confirmed) return;
+  const res = await window.routerClient.saveApnSettings(apn, auth);
+  showToast(res.ok ? (res.message || 'تم حفظ APN') : (res.error || 'فشل حفظ APN'));
+};
+
+window.toggleVoLte = async (enabled) => {
+  const res = await window.routerClient.toggleVoLte(enabled);
+  showToast(res.ok ? 'تم تحديث إعداد VoLTE' : (res.error || 'ميزة VoLTE غير مدعومة أو مقفلة في الفيرموير'));
+  await loadLteData();
+};
+
+window.saveWifiSettings = async () => {
+  const ssid = document.getElementById('wifi-ssid').value.trim();
+  const password = document.getElementById('wifi-pass').value;
+  const security = document.getElementById('wifi-security').value;
+  if (!ssid || ssid.length > 32) {
+    showToast('اسم الشبكة SSID غير صالح');
+    return;
+  }
+  if (security !== 'OPEN' && password.length < 8) {
+    showToast('كلمة مرور الواي فاي يجب أن تكون 8 أحرف على الأقل');
+    return;
+  }
+  const confirmed = await askConfirmation('تعديل إعدادات Wi-Fi قد يفصل اتصال هاتفك بالراوتر لحين إعادة الاتصال بالاسم وكلمة المرور الجديدة. متابعة؟');
+  if (!confirmed) return;
+  const res = await window.routerClient.saveWifiSettings({
+    enabled: document.getElementById('wifi-enabled').checked,
+    broadcast: document.getElementById('wifi-broadcast').checked,
+    ssid,
+    password,
+    security,
+    channel: document.getElementById('wifi-channel').value,
+    bandwidth: document.getElementById('wifi-bandwidth').value
+  });
+  showToast(res.ok ? (res.message || 'تم الحفظ') : (res.error || 'فشل حفظ إعدادات Wi-Fi'));
+};
+
+window.toggleDeviceBlock = async (mac, block) => {
+  const confirmed = await askConfirmation(block ? `هل تريد حظر الجهاز (${mac})؟` : `هل تريد إلغاء حظر الجهاز (${mac})؟`);
+  if (!confirmed) return;
+  const res = await window.routerClient.setDeviceBlock(mac, block);
+  showToast(res.ok ? 'تم تحديث حالة الجهاز' : (res.error || 'الحظر غير مدعوم في هذا الفيرموير'));
+  await window.loadDevicesData();
+};
+
+window.sendSmsMessage = async () => {
+  const to = document.getElementById('sms-to').value.trim();
+  const body = document.getElementById('sms-body').value.trim();
+  if (!to || !body) {
+    showToast('أدخل رقم المستلم ونص الرسالة');
+    return;
+  }
+  const res = await window.routerClient.sendSms(to, body);
+  if (res.ok) {
+    document.getElementById('sms-body').value = '';
+    showToast('تم إرسال الرسالة');
+    await window.loadSmsData();
+  } else {
+    showToast(res.error || 'فشل إرسال الرسالة');
+  }
+};
+
+window.deleteSmsMessage = async (id) => {
+  const confirmed = await askConfirmation('هل تريد حذف هذه الرسالة؟');
+  if (!confirmed) return;
+  const res = await window.routerClient.deleteSms(id);
+  showToast(res.ok ? 'تم حذف الرسالة' : (res.error || 'فشل حذف الرسالة'));
+  await window.loadSmsData();
+};
+
+window.saveUsageAlert = () => {
+  const val = Math.max(1, Number(document.getElementById('usage-alert-gb').value) || 100);
+  window.storageManager.set('usage_alert_gb', val);
+  showToast('تم حفظ حد التنبيه');
+  loadUsageData();
+};
+
+window.changeAdminPassword = async () => {
+  const newPass = document.getElementById('admin-new-pass').value;
+  if (!newPass || newPass.length < 4) {
+    showToast('كلمة المرور يجب أن تكون 4 أحرف على الأقل');
+    return;
+  }
+  const confirmed = await askConfirmation('هل أنت متأكد من تغيير كلمة مرور مسؤول الراوتر؟');
+  if (!confirmed) return;
+  const res = await window.routerClient.changeAdminPassword(newPass);
+  if (res.ok) {
+    document.getElementById('admin-new-pass').value = '';
+    showToast('تم تغيير كلمة المرور بنجاح');
+  } else {
+    showToast(res.error || 'فشل تغيير كلمة المرور');
+  }
+};
+
+window.exportRouterBackup = async () => {
+  const snapshot = await window.routerClient.getDiagnosticSnapshot();
+  const jsonText = JSON.stringify(snapshot, null, 2);
+  if (window.securityManager.hasNativeBridge()) {
+    const res = JSON.parse(window.AndroidRouterBridge.exportBackupText(`zlt_s25_backup_${Date.now()}.json`, jsonText));
+    showToast(res.ok ? 'تم تجهيز ملف النسخة الاحتياطية للمشاركة والحفظ' : (res.error || 'فشل التصدير'));
+  } else {
+    showToast('تم إنشاء نسخة الإعدادات');
+  }
+};
+
+window.loadRouterLogs = async () => {
+  const box = document.getElementById('router-logs-box');
+  const snapshot = await window.routerClient.getDiagnosticSnapshot();
+  box.style.display = 'block';
+  box.innerText = JSON.stringify(snapshot, null, 2);
+};
+
+window.triggerReboot = async () => {
+  const confirmed = await askConfirmation('هل أنت متأكد من رغبتك في إعادة تشغيل راوتر ZLT S25؟ سينقطع الإنترنت لمدة دقيقة تقريباً.');
+  if (!confirmed) return;
+  const res = await window.routerClient.rebootRouter();
+  showToast(res.ok ? 'تم إرسال أمر إعادة التشغيل بنجاح' : (res.error || 'تعذر إعادة التشغيل'));
+};
+
+window.saveUsageAlert = window.saveUsageAlert;
+
+function askConfirmation(message) {
+  return new Promise((resolve) => {
+    confirmResolver = resolve;
+    document.getElementById('confirm-message').innerText = message;
+    document.getElementById('confirm-modal').classList.add('open');
+  });
+}
+
+window.resolveConfirm = (accepted) => {
+  document.getElementById('confirm-modal').classList.remove('open');
+  if (confirmResolver) {
+    const fn = confirmResolver;
+    confirmResolver = null;
+    fn(Boolean(accepted));
+  }
+};
+
+/* Android Network & Hardware Back Integration */
+window.onNetworkStateChanged = () => {
+  if (!window.routerClient.isSimulation) {
+    const net = window.routerDiscovery.getNetworkInfo();
+    if (net.connectedToWifi && net.gatewayIp) {
+      window.routerClient.setTarget(net.gatewayIp, window.routerClient.scheme);
+    }
+    refreshDashboardData();
+  }
+};
+
+window.handleNativeBack = () => {
+  if (document.getElementById('confirm-modal')?.classList.contains('open')) {
+    window.resolveConfirm(false);
+    return true;
+  }
+  if (document.getElementById('auth-modal')?.classList.contains('open')) {
+    window.closeModal('auth-modal');
+    return true;
+  }
+  if (currentSection !== 'home') {
+    switchSection('home');
+    return true;
+  }
+  return false;
+};
+
+function showToast(message) {
+  let toast = document.getElementById('app-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'app-toast';
+    toast.className = 'toast';
+    document.body.appendChild(toast);
+  }
+  toast.innerText = message;
+  toast.classList.add('show');
+  setTimeout(() => toast.classList.remove('show'), 3200);
+}
