@@ -50,6 +50,10 @@ class RouterNativeBridge(
 
     // In-memory cookie jar keyed by router IP; never persisted to disk or localStorage.
     private val cookieJar = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+    // Verified router endpoints (discovered Wi-Fi default gateway or probeRouter-confirmed ZLT/router UI).
+    private val verifiedRouterIps = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var lastDiscoveredGateway: String = ""
 
     @JavascriptInterface
     fun getAppInfo(): String {
@@ -108,6 +112,11 @@ class RouterNativeBridge(
                         gatewayIp = candidate
                     }
                 }
+            }
+
+            if (gatewayIp.isNotEmpty()) {
+                lastDiscoveredGateway = gatewayIp
+                verifiedRouterIps.add(gatewayIp)
             }
 
             // Fallback heuristic from local IP subnet (e.g. 192.168.0.x -> 192.168.0.1)
@@ -171,6 +180,7 @@ class RouterNativeBridge(
                     respBody.contains("cr_version") ||
                     respBody.trim().startsWith("{")
                 if (isZltGoform) {
+                    verifiedRouterIps.add(cleanIp)
                     return JSONObject().apply {
                         put("reachable", true)
                         put("scheme", scheme)
@@ -200,6 +210,9 @@ class RouterNativeBridge(
                     html.contains("login", ignoreCase = true) ||
                     html.contains("router", ignoreCase = true) ||
                     html.contains("<html", ignoreCase = true)
+                if (isRouterPage) {
+                    verifiedRouterIps.add(cleanIp)
+                }
                 return JSONObject().apply {
                     put("reachable", true)
                     put("scheme", scheme)
@@ -232,13 +245,20 @@ class RouterNativeBridge(
         if (!isPrivateLanIp(cleanIp)) {
             return errorJson(400, "INVALID_IP", "عنوان الراوتر خارج نطاق الشبكة المحلية المسموح به")
         }
+        if (!isVerifiedRouterTarget(cleanIp)) {
+            // Verify target actually responds as a router/gateway before issuing API commands
+            val probeJson = JSONObject(probeRouter(cleanIp))
+            if (!probeJson.optBoolean("reachable", false)) {
+                return errorJson(403, "UNVERIFIED_ROUTER", "العنوان $cleanIp غير مُتحقق كبوابة راوتر ZLT S25 على هذه الشبكة")
+            }
+        }
         if (cleanScheme != "http" && cleanScheme != "https") {
             return errorJson(400, "INVALID_SCHEME", "بروتوكول الاتصال غير مدعوم")
         }
         if (cleanMethod != "GET" && cleanMethod != "POST") {
             return errorJson(400, "INVALID_METHOD", "نوع الطلب غير مدعوم")
         }
-        if (!path.startsWith("/") || path.contains("..")) {
+        if (!path.startsWith("/") || path.contains("..") || path.contains("\r") || path.contains("\n")) {
             return errorJson(400, "INVALID_PATH", "مسار الطلب غير صالح")
         }
 
@@ -248,8 +268,9 @@ class RouterNativeBridge(
                 val obj = JSONObject(headersJson)
                 val keys = obj.keys()
                 while (keys.hasNext()) {
-                    val key = keys.next()
-                    headerMap[key] = obj.optString(key)
+                    val key = keys.next().replace(Regex("[\\r\\n:]"), "")
+                    val value = obj.optString(key).replace(Regex("[\\r\\n]"), "")
+                    if (key.isNotBlank()) headerMap[key] = value
                 }
             } catch (_: Exception) {
             }
@@ -533,6 +554,18 @@ class RouterNativeBridge(
         }
     }
 
+    private fun isVerifiedRouterTarget(ip: String): Boolean {
+        if (ip == lastDiscoveredGateway || verifiedRouterIps.contains(ip)) return true
+        val profiles = credentialStore.getProfiles()
+        for (i in 0 until profiles.length()) {
+            if (profiles.optJSONObject(i)?.optString("ip") == ip) {
+                verifiedRouterIps.add(ip)
+                return true
+            }
+        }
+        return false
+    }
+
     private fun captureSetCookies(ip: String, setCookies: List<String>?) {
         if (setCookies.isNullOrEmpty()) return
         val jar = cookieJar.computeIfAbsent(ip) { ConcurrentHashMap() }
@@ -540,8 +573,9 @@ class RouterNativeBridge(
             val pair = raw.substringBefore(";").trim()
             val eqIdx = pair.indexOf('=')
             if (eqIdx > 0) {
-                val name = pair.substring(0, eqIdx).trim()
-                val value = pair.substring(eqIdx + 1).trim()
+                val name = pair.substring(0, eqIdx).trim().replace(Regex("[\\r\\n;\\s]"), "")
+                val value = pair.substring(eqIdx + 1).trim().replace(Regex("[\\r\\n;]"), "")
+                if (name.isEmpty()) continue
                 if (value.isEmpty() || value == "deleted") {
                     jar.remove(name)
                 } else {

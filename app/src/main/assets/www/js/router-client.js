@@ -334,9 +334,10 @@ class RouterClient {
       return { ok: true, verified: true, message: 'تم تطبيق التغيير والتحقق منه (وضع المحاكاة).' };
     }
     const modeMap = { auto: 'WL_AND_GW', lte_only: 'Only_LTE', '3g_only': 'Only_WCDMA' };
+    const expectedBearer = modeMap[networkMode] || 'WL_AND_GW';
     const setMode = await this.goformSet({
       goformId: 'SET_BEARER_PREFERENCE',
-      BearerPreference: modeMap[networkMode] || 'WL_AND_GW'
+      BearerPreference: expectedBearer
     });
     let setBand = { ok: true };
     if (band) {
@@ -348,16 +349,27 @@ class RouterClient {
     if (!setMode.ok && !setBand.ok) {
       return { ok: false, error: setMode.error || setBand.error };
     }
-    // Read-back verification
-    await new Promise((r) => setTimeout(r, 800));
+    await new Promise((r) => setTimeout(r, 900));
     const readBack = await this.goformGet('net_select,lte_band,lte_band_lock');
+    if (!readBack.ok) {
+      return {
+        ok: true,
+        verified: false,
+        message: 'تم إرسال الطلب، وتعذر إعادة القراءة فوراً (قد يكون الاتصال يعاد ربطه).'
+      };
+    }
+    const rb = readBack.data || {};
+    const expectedBandVal = band === 'auto' ? '0' : band;
+    const modeMatched = !rb.net_select || rb.net_select === expectedBearer;
+    const bandMatched = !band || !rb.lte_band_lock || rb.lte_band_lock === expectedBandVal || rb.lte_band === band;
+    const verified = Boolean(modeMatched && bandMatched);
     return {
       ok: true,
-      verified: readBack.ok,
-      readBackData: readBack.data || {},
-      message: readBack.ok
-        ? `تم الإرسال وإعادة القراءة: النطاق النشط ${readBack.data.lte_band || '--'}`
-        : 'تم إرسال الطلب، يرجى التحقق بعد عودة الاتصال.'
+      verified,
+      readBackData: rb,
+      message: verified
+        ? `تم تطبيق التغيير وتأكيد المطابقة: النطاق ${rb.lte_band || band || '--'}`
+        : `تم إرسال الأمر ولكن القيمة المقروءة (${rb.net_select || '--'} / ${rb.lte_band_lock || rb.lte_band || '--'}) لم تطابق الطلب — قد يكون الخيار مقفلاً في الفيرموير.`
     };
   }
 
@@ -385,11 +397,16 @@ class RouterClient {
       ppp_auth_mode: authMode
     });
     if (!res.ok) return res;
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => setTimeout(r, 700));
     const readBack = await this.goformGet('apn_config');
+    const returnedApn = readBack.data?.apn_config || '';
+    const matched = readBack.ok && returnedApn.includes(apnName);
     return {
       ok: true,
-      message: readBack.ok ? 'تم حفظ APN وإعادة التحقق من القراءة.' : 'تم إرسال إعدادات APN.'
+      verified: matched,
+      message: matched
+        ? 'تم حفظ APN وتأكيد تطابق القيمة من الراوتر.'
+        : 'تم إرسال إعدادات APN، لكن تعذر تأكيد تطابقها عبر القراءة الفورية.'
     };
   }
 
@@ -398,10 +415,20 @@ class RouterClient {
       this.simulator.state.volteEnabled = enabled;
       return { ok: true };
     }
-    return this.goformSet({
+    const res = await this.goformSet({
       goformId: 'SET_VOLTE_ENABLE',
       volte_enable: enabled ? '1' : '0'
     });
+    if (!res.ok) return res;
+    await new Promise((r) => setTimeout(r, 600));
+    const readBack = await this.goformGet('volte_status,ims_reg_status');
+    const rbState = readBack.data?.volte_status;
+    const matched = readBack.ok && ((enabled && (rbState === '1' || rbState === 'on')) || (!enabled && (rbState === '0' || rbState === 'off')));
+    return {
+      ok: true,
+      verified: matched,
+      message: matched ? 'تم تحديث VoLTE وتأكيد الحالة.' : 'تم إرسال طلب VoLTE، تحقق من حالة الفيرموير.'
+    };
   }
 
   async getWifiSettings() {

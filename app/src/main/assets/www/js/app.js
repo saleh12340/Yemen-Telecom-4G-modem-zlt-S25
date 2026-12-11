@@ -166,11 +166,7 @@ async function refreshDashboardData() {
   updateConnectionUi(status);
 
   if (!status || !status.ok) {
-    ['stat-router-link', 'stat-ipv4-status', 'stat-sim', 'stat-operator', 'stat-mode', 'stat-wan-ip', 'stat-dns', 'stat-uptime', 'stat-firmware', 'stat-antenna', 'stat-dl', 'stat-ul', 'stat-dl-total', 'stat-ul-total', 'stat-total-data']
-      .forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) el.innerText = '--';
-      });
+    resetStaleRouterViews();
     return;
   }
 
@@ -199,6 +195,7 @@ async function refreshDashboardData() {
 async function loadLteData() {
   const lte = await window.routerClient.getLteInfo();
   if (!lte || !lte.ok) {
+    resetLteDom();
     showToast(lte?.error || 'تعذر قراءة بيانات LTE');
     return;
   }
@@ -273,7 +270,15 @@ window.loadDevicesData = async () => {
 
 async function loadSignalAnalysis() {
   const lte = await window.routerClient.getLteInfo();
-  if (!lte || !lte.ok) return;
+  if (!lte || !lte.ok) {
+    ['sig-rsrp-val', 'sig-sinr-val', 'sig-cell-summary', 'sig-quality-eval', 'sig-stability-val'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.innerText = '--';
+    });
+    document.getElementById('signal-recommendations').innerText = 'يرجى الاتصال بالراوتر أو تفعيل وضع المحاكاة لعرض التوصيات.';
+    window.lightweightCharts.drawSignalChart(document.getElementById('signal-history-canvas'), []);
+    return;
+  }
 
   const rsrpNum = parseFloat(lte.rsrp);
   const sinrNum = parseFloat(lte.sinr);
@@ -387,7 +392,13 @@ async function loadUsageData() {
 
 async function loadAdminData() {
   const admin = await window.routerClient.getAdminInfo();
-  if (!admin || !admin.ok) return;
+  if (!admin || !admin.ok) {
+    ['admin-lan-ip', 'admin-netmask', 'admin-dhcp-range', 'admin-dns', 'admin-sec-flags'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.innerText = '--';
+    });
+    return;
+  }
   document.getElementById('admin-lan-ip').innerText = admin.lanIp;
   document.getElementById('admin-netmask').innerText = admin.netmask;
   document.getElementById('admin-dhcp-range').innerText = admin.dhcpRange;
@@ -457,18 +468,46 @@ window.manualRefresh = async () => {
   showToast('تم تحديث البيانات');
 };
 
+function resetLteDom() {
+  ['lte-band', 'lte-configured-band', 'lte-rsrp', 'lte-rsrq', 'lte-sinr', 'lte-rssi', 'lte-cellid', 'lte-pci', 'lte-mcs-cqi', 'lte-roaming', 'volte-status-text']
+    .forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.innerText = '--';
+    });
+  const badge = document.getElementById('lte-active-band-badge');
+  if (badge) badge.innerText = 'Band --';
+}
+
+function resetStaleRouterViews() {
+  ['stat-router-link', 'stat-ipv4-status', 'stat-sim', 'stat-operator', 'stat-mode', 'stat-wan-ip', 'stat-dns', 'stat-uptime', 'stat-firmware', 'stat-antenna', 'stat-dl', 'stat-ul', 'stat-dl-total', 'stat-ul-total', 'stat-total-data',
+    'sig-rsrp-val', 'sig-sinr-val', 'sig-cell-summary', 'sig-quality-eval', 'sig-stability-val',
+    'usage-daily', 'usage-weekly', 'usage-monthly', 'usage-total',
+    'admin-lan-ip', 'admin-netmask', 'admin-dhcp-range', 'admin-dns', 'admin-sec-flags']
+    .forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.innerText = '--';
+    });
+  resetLteDom();
+  const devList = document.getElementById('devices-list');
+  if (devList) devList.innerHTML = '';
+  const smsList = document.getElementById('sms-list');
+  if (smsList) smsList.innerHTML = '';
+}
+
 window.switchToRealMode = async () => {
+  resetStaleRouterViews();
   window.routerClient.setMode(false);
   const simToggle = document.getElementById('settings-sim-toggle');
   if (simToggle) simToggle.checked = false;
-  await refreshDashboardData();
+  await loadSectionData(currentSection);
 };
 
 window.enableSimulationMode = async () => {
+  resetStaleRouterViews();
   window.routerClient.setMode(true);
   const simToggle = document.getElementById('settings-sim-toggle');
   if (simToggle) simToggle.checked = true;
-  await refreshDashboardData();
+  await loadSectionData(currentSection);
 };
 
 window.runAutoDiscovery = async (fromSettings) => {
