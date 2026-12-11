@@ -32,6 +32,13 @@ class SecurityManager {
     return '';
   }
 
+  md5Hex(text) {
+    if (this.hasNativeBridge() && typeof globalThis.AndroidRouterBridge.md5Hex === 'function') {
+      return globalThis.AndroidRouterBridge.md5Hex(String(text));
+    }
+    return '';
+  }
+
   base64Encode(text) {
     if (this.hasNativeBridge() && typeof globalThis.AndroidRouterBridge.base64Encode === 'function') {
       return globalThis.AndroidRouterBridge.base64Encode(String(text));

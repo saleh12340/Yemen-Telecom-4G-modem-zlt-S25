@@ -424,6 +424,9 @@ class RouterNativeBridge(
         if (!headerMap.containsKey("Referer")) {
             headerMap["Referer"] = "$cleanScheme://$cleanIp/index.html"
         }
+        if (!headerMap.containsKey("Origin")) {
+            headerMap["Origin"] = "$cleanScheme://$cleanIp"
+        }
         if (!headerMap.containsKey("X-Requested-With")) {
             headerMap["X-Requested-With"] = "XMLHttpRequest"
         }
@@ -449,6 +452,13 @@ class RouterNativeBridge(
     @JavascriptInterface
     fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
+        val hash = digest.digest(input.toByteArray(StandardCharsets.UTF_8))
+        return hash.joinToString("") { "%02x".format(it) }
+    }
+
+    @JavascriptInterface
+    fun md5Hex(input: String): String {
+        val digest = MessageDigest.getInstance("MD5")
         val hash = digest.digest(input.toByteArray(StandardCharsets.UTF_8))
         return hash.joinToString("") { "%02x".format(it) }
     }
@@ -565,6 +575,8 @@ class RouterNativeBridge(
             put("isRouterPage", p.isRouterPage)
             if (p.htmlTitle.isNotEmpty()) put("htmlTitle", p.htmlTitle)
             put("detectedHints", JSONArray(p.detectedHints))
+            put("loginHints", JSONArray(p.loginHints))
+            if (p.loginSnippet.isNotEmpty()) put("loginSnippet", p.loginSnippet)
             if (p.authRequired) put("authRequired", true)
             if (p.sslSelfSigned) put("sslSelfSigned", true)
             if (p.sslCertMismatch) put("sslCertMismatch", true)

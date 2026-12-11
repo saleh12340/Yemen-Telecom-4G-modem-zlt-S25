@@ -169,3 +169,88 @@ test('RouterClient separates SSL_SELF_SIGNED, AUTH_REQUIRED, AUTH_REJECTED, SESS
   assert.equal(timeoutRes.errorCode, 'TIMEOUT');
   assert.equal(timeoutRes.offline, true);
 });
+
+test('RouterClient login supports uppercase SHA-256 + AD digest and avoids brute-force on lockout', async () => {
+  const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+  const md5 = (s) => crypto.createHash('md5').update(s).digest('hex');
+
+  const expectedUpperHash = sha(sha('admin123').toUpperCase() + 'ABCDEF1234567890').toUpperCase();
+  const expectedAd = md5(md5('V3T/512M' + 'CR_YT_1.0') + 'RAND999');
+
+  let capturedBody = '';
+  const client = setupEnv({
+    sha256Hex: sha,
+    md5Hex: md5,
+    base64Encode: (s) => Buffer.from(s, 'utf8').toString('base64'),
+    probeRouter: () => JSON.stringify({
+      reachable: true,
+      scheme: 'http',
+      apiType: 'tozed_reqproc',
+      loginHints: ['hex_sha256', 'toUpperCase', 'RD', 'LD']
+    }),
+    requestRouter: (method, _ip, _scheme, path, body) => {
+      if (method === 'GET' && path.includes('LD')) {
+        return JSON.stringify({
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            LD: 'ABCDEF1234567890',
+            RD: 'RAND999',
+            wa_inner_version: 'V3T/512M',
+            cr_version: 'CR_YT_1.0',
+            WEB_ATTR_IF_SUPPORT_SHA256: '1',
+            loginfo: 'no'
+          })
+        });
+      }
+      if (method === 'POST') {
+        capturedBody = body || '';
+        const params = new URLSearchParams(capturedBody);
+        const passOk = params.get('password') === expectedUpperHash;
+        const adOk = params.get('AD') === expectedAd;
+        return JSON.stringify({
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ result: passOk && adOk ? '0' : '1' })
+        });
+      }
+      if (method === 'GET' && path.includes('loginfo')) {
+        return JSON.stringify({
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ loginfo: 'ok', wa_inner_version: 'V3T/512M' })
+        });
+      }
+      return JSON.stringify({ ok: true, status: 200, body: '{}' });
+    }
+  });
+
+  const loginOk = await client.login('admin', 'admin123');
+  assert.equal(loginOk.ok, true);
+  assert.equal(client.isAuthenticated, true);
+  assert.equal(client.lastLoginDebug.attemptsTried[0], 'sha256_double_upper');
+
+  // Lockout guard: does not issue POST when login_lock_time > 0
+  let postAttemptedWhileLocked = false;
+  const lockedClient = setupEnv({
+    sha256Hex: sha,
+    md5Hex: md5,
+    base64Encode: (s) => Buffer.from(s, 'utf8').toString('base64'),
+    probeRouter: () => JSON.stringify({ reachable: true, scheme: 'http', apiType: 'zlt_goform' }),
+    requestRouter: (method) => {
+      if (method === 'POST') {
+        postAttemptedWhileLocked = true;
+      }
+      return JSON.stringify({
+        ok: true,
+        status: 200,
+        body: JSON.stringify({ login_lock_time: '120', loginfo: 'no' })
+      });
+    }
+  });
+  const lockRes = await lockedClient.login('admin', 'admin123');
+  assert.equal(lockRes.ok, false);
+  assert.equal(lockRes.errorCode, 'AUTH_LOCKED');
+  assert.equal(postAttemptedWhileLocked, false);
+});
+

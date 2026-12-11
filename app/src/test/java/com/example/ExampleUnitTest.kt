@@ -385,6 +385,45 @@ class ExampleUnitTest {
     }
   }
 
+  @Test
+  fun probeRouter_extractsLoginHintsAndSnippet() {
+    val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+    server.createContext("/") { ex ->
+      val html = "<html><head><title>ZLT S25</title><script src=\"/js/login.js\"></script></head><body></body></html>"
+        .toByteArray(StandardCharsets.UTF_8)
+      ex.sendResponseHeaders(200, html.size.toLong())
+      ex.responseBody.use { it.write(html) }
+    }
+    server.createContext("/js/login.js") { ex ->
+      val js = """
+        function doLogin(pwd, ld, rd) {
+          var p = hex_sha256(hex_sha256(pwd).toUpperCase() + ld).toUpperCase();
+          return post('/reqproc/proc_post', { goformId: 'LOGIN', password: p, AD: hex_md5(rd) });
+        }
+      """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+      ex.sendResponseHeaders(200, js.size.toLong())
+      ex.responseBody.use { it.write(js) }
+    }
+    server.createContext("/reqproc/proc_get") { ex ->
+      val body = "{\"wa_inner_version\":\"V3T/512M\",\"LD\":\"ABCD\",\"RD\":\"1234\"}"
+        .toByteArray(StandardCharsets.UTF_8)
+      ex.sendResponseHeaders(200, body.size.toLong())
+      ex.responseBody.use { it.write(body) }
+    }
+    server.start()
+    try {
+      val client = RouterHttpClient(hostValidator = { it == "127.0.0.1" })
+      val probe = client.probeRouter("127.0.0.1", preferredPort = server.address.port)
+      assertTrue(probe.reachable)
+      assertEquals("tozed_reqproc", probe.apiType)
+      assertTrue(probe.loginHints.contains("hex_sha256"))
+      assertTrue(probe.loginHints.contains("toUpperCase"))
+      assertTrue(probe.loginSnippet.contains("goformId: 'LOGIN'"))
+    } finally {
+      server.stop(0)
+    }
+  }
+
   private fun createEphemeralSelfSignedSslContext(): Pair<File, SSLContext> {
     val ksFile = File.createTempFile("zlt-test-cert-", ".p12")
     ksFile.delete()

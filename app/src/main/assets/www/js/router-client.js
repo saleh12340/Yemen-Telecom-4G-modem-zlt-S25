@@ -95,6 +95,8 @@ class RouterClient {
     this.lastProbe = null;
     this.probedTargetKey = '';
     this.pendingCertInfo = null;
+    this.lastLoginDebug = null;
+    this.requiresAdAuth = false;
     this.simulator = new ZltSimulator();
   }
 
@@ -429,10 +431,25 @@ class RouterClient {
       };
     }
 
+    const finalParams = Object.assign({}, params);
+    if (this.requiresAdAuth && finalParams.goformId !== 'LOGIN' && !finalParams.AD) {
+      const adPre = await this.goformGet('RD,wa_inner_version,cr_version', false);
+      if (adPre.ok && adPre.data && adPre.data.RD) {
+        const adVal = this.computeZteAdDigest(
+          adPre.data.wa_inner_version,
+          adPre.data.cr_version,
+          adPre.data.RD,
+          sec,
+          this.lastProbe?.loginHints || []
+        );
+        if (adVal) finalParams.AD = adVal;
+      }
+    }
+
     const { postPath } = this.getEndpoints();
     const form = new URLSearchParams();
     form.append('isTest', 'false');
-    Object.entries(params).forEach(([k, v]) => {
+    Object.entries(finalParams).forEach(([k, v]) => {
       form.append(k, String(v));
     });
 
@@ -525,6 +542,119 @@ class RouterClient {
     }
   }
 
+  computeZteAdDigest(waVersion, crVersion, rdValue, sec, hints = []) {
+    const rd = String(rdValue || '');
+    const wa = String(waVersion || '');
+    const cr = String(crVersion || '');
+    if (!rd || (!wa && !cr) || !sec) return '';
+    const preferUpper = hints.some((h) => /hexcase/i.test(h));
+    if (sec.md5Hex) {
+      const inner = sec.md5Hex(wa + cr);
+      if (inner) {
+        const normInner = preferUpper ? inner.toUpperCase() : inner.toLowerCase();
+        const outer = sec.md5Hex(normInner + rd);
+        return preferUpper ? outer.toUpperCase() : outer.toLowerCase();
+      }
+    }
+    if (sec.sha256Hex) {
+      const inner = sec.sha256Hex(wa + cr);
+      if (!inner) return '';
+      const normInner = preferUpper ? inner.toUpperCase() : inner.toLowerCase();
+      const outer = sec.sha256Hex(normInner + rd);
+      return preferUpper ? outer.toUpperCase() : outer.toLowerCase();
+    }
+    return '';
+  }
+
+  encodeLoginPassword(strategy, password, ldValue, sec) {
+    const ld = String(ldValue || '');
+    const b64 = sec ? sec.base64Encode(password) : password;
+    const sha = (v) => (sec && sec.sha256Hex ? sec.sha256Hex(v) : '');
+    const md5 = (v) => (sec && sec.md5Hex ? sec.md5Hex(v) : '');
+
+    switch (strategy) {
+      case 'sha256_double_upper': {
+        const p = sha(password).toUpperCase();
+        if (!p) return b64;
+        return ld ? sha(p + ld).toUpperCase() : p;
+      }
+      case 'sha256_double_lower': {
+        const p = sha(password).toLowerCase();
+        if (!p) return b64;
+        return ld ? sha(p + ld).toLowerCase() : p;
+      }
+      case 'sha256_single_upper': {
+        const res = sha(ld ? (password + ld) : password);
+        return res ? res.toUpperCase() : b64;
+      }
+      case 'sha256_single_lower': {
+        const res = sha(ld ? (password + ld) : password);
+        return res ? res.toLowerCase() : b64;
+      }
+      case 'md5_double_lower': {
+        const m = md5(password).toLowerCase();
+        if (!m) return b64;
+        return ld ? md5(m + ld).toLowerCase() : m;
+      }
+      case 'md5_lower': {
+        const m = md5(password);
+        return m ? m.toLowerCase() : b64;
+      }
+      case 'plain':
+        return password;
+      case 'base64':
+      default:
+        return b64;
+    }
+  }
+
+  buildLoginStrategyOrder(preData, loginHints = []) {
+    const d = preData || {};
+    const ld = String(d.LD || '');
+    const shaFlag = String(d.WEB_ATTR_IF_SUPPORT_SHA256 || '');
+    const hints = Array.isArray(loginHints) ? loginHints : [];
+
+    const hintUpper = hints.some((h) => /touppercase|hexcase/i.test(h)) ||
+      (ld.length >= 16 && /^[0-9A-F]+$/.test(ld) && /[A-F]/.test(ld));
+    const hintMd5 = hints.some((h) => /md5/i.test(h));
+    const hintB64 = hints.some((h) => /base64|btoa|encode64/i.test(h));
+    const hintSha = shaFlag === '1' || shaFlag === '2' || ld.length > 0 || hints.some((h) => /sha256/i.test(h));
+
+    const order = [];
+    const pushUnique = (s) => {
+      if (!order.includes(s)) order.push(s);
+    };
+
+    if (hintSha && ld) {
+      if (hintUpper) {
+        pushUnique('sha256_double_upper');
+        pushUnique('sha256_double_lower');
+      } else {
+        pushUnique('sha256_double_lower');
+        pushUnique('sha256_double_upper');
+      }
+      pushUnique(hintMd5 ? 'md5_double_lower' : 'base64');
+    } else if (hintSha) {
+      pushUnique(hintUpper ? 'sha256_single_upper' : 'sha256_single_lower');
+      pushUnique(hintUpper ? 'sha256_single_lower' : 'sha256_single_upper');
+      pushUnique('base64');
+    } else if (hintMd5) {
+      pushUnique(ld ? 'md5_double_lower' : 'md5_lower');
+      pushUnique('base64');
+      pushUnique('plain');
+    } else if (hintB64) {
+      pushUnique('base64');
+      pushUnique('plain');
+      pushUnique('sha256_double_upper');
+    } else {
+      pushUnique('base64');
+      pushUnique('plain');
+      pushUnique('sha256_single_upper');
+    }
+
+    return order.slice(0, 3);
+  }
+
   async login(username, password) {
     if (this.isSimulation) {
       this.isAuthenticated = true;
@@ -549,8 +679,11 @@ class RouterClient {
       };
     }
 
-    // Step 2: Query login challenge (LD) and SHA256 flag (tolerate 401/empty pre-login on locked firmware)
-    const pre = await this.goformGet('LD,wa_inner_version,WEB_ATTR_IF_SUPPORT_SHA256,loginfo', false);
+    // Step 2: Query login challenges (LD, RD), SHA256 flag, and lockout counters
+    let pre = await this.goformGet(
+      'LD,RD,wa_inner_version,cr_version,WEB_ATTR_IF_SUPPORT_SHA256,loginfo,psw_fail_num_str,login_lock_time',
+      false
+    );
     if (!pre.ok && pre.offline) {
       return pre;
     }
@@ -558,45 +691,122 @@ class RouterClient {
       return pre;
     }
 
-    const d = pre.ok ? (pre.data || {}) : {};
-    const ld = d.LD || '';
-    const supportsSha = String(d.WEB_ATTR_IF_SUPPORT_SHA256 || '') === '1' || ld.length > 0;
-    const sec = this.getSecurity();
-
-    let encodedPass = sec ? sec.base64Encode(password) : password;
-    if (supportsSha && ld && sec) {
-      const pHash = sec.sha256Hex(password);
-      if (pHash) {
-        encodedPass = sec.sha256Hex(pHash + ld);
-      }
-    }
-
-    let loginRes = await this.goformSet({
-      goformId: 'LOGIN',
-      username: username || 'admin',
-      password: encodedPass
-    }, false);
-
-    // Fallback to Base64 if firmware rejects SHA-256 or didn't accept challenge
-    if (!loginRes.ok && !loginRes.offline && supportsSha && sec) {
-      const b64Pass = sec.base64Encode(password);
-      if (b64Pass && b64Pass !== encodedPass) {
-        loginRes = await this.goformSet({
-          goformId: 'LOGIN',
-          username: username || 'admin',
-          password: b64Pass
-        }, false);
-      }
-    }
-
-    if (!loginRes.ok) {
-      this.isAuthenticated = false;
-      const reason = loginRes.rawResult
-        ? `رفض الراوتر تسجيل الدخول (رمز ${loginRes.rawResult}). تأكد من كلمة مرور الإدارة.`
-        : (loginRes.error || 'فشل تسجيل الدخول. تأكد من كلمة المرور أو اسم المستخدم.');
+    let d = pre.ok ? (pre.data || {}) : {};
+    const lockTimeInitial = Number(d.login_lock_time || 0);
+    if (lockTimeInitial > 0) {
       return {
         ok: false,
-        errorCode: loginRes.offline ? (loginRes.errorCode || 'UNREACHABLE') : 'AUTH_REJECTED',
+        errorCode: 'AUTH_LOCKED',
+        error: `الراوتر مقفل مؤقتاً للحماية بعد محاولات دخول متكررة. انتظر ${lockTimeInitial} ثانية ثم أعد المحاولة.`
+      };
+    }
+
+    const sec = this.getSecurity();
+    const loginHints = Array.isArray(this.lastProbe?.loginHints) ? this.lastProbe.loginHints : [];
+    const loginSnippet = String(this.lastProbe?.loginSnippet || '');
+    const strategies = this.buildLoginStrategyOrder(d, loginHints);
+    const passwordField = loginHints.includes('login_pwd') ? 'login_pwd' : 'password';
+    const includeAd = Boolean(d.RD) || loginHints.some((h) => /"AD"|'AD'|AD:/i.test(h));
+    this.requiresAdAuth = Boolean(d.RD);
+
+    const attemptsTried = [];
+    let loginRes = null;
+
+    for (let idx = 0; idx < strategies.length; idx++) {
+      const strategy = strategies[idx];
+
+      // Refresh LD/RD challenge before retry attempts so challenges are never stale
+      if (idx > 0) {
+        const refreshPre = await this.goformGet('LD,RD,login_lock_time,psw_fail_num_str', false);
+        if (refreshPre.ok && refreshPre.data) {
+          d = Object.assign({}, d, refreshPre.data);
+          const lockNow = Number(d.login_lock_time || 0);
+          if (lockNow > 0) {
+            this.lastLoginDebug = {
+              scheme: this.scheme,
+              apiType: this.apiType,
+              hadLd: Boolean(d.LD),
+              ldLength: String(d.LD || '').length,
+              hadRd: Boolean(d.RD),
+              supportSha256Flag: String(d.WEB_ATTR_IF_SUPPORT_SHA256 || ''),
+              attemptsTried,
+              lastRawResult: loginRes?.rawResult || '5',
+              loginLockTime: String(lockNow),
+              loginHints,
+              loginSnippet
+            };
+            return {
+              ok: false,
+              errorCode: 'AUTH_LOCKED',
+              error: `الراوتر مقفل مؤقتاً للحماية (${lockNow} ثانية). تأكد من كلمة مرور الإدارة ثم انتظر انتهاء المهلة.`
+            };
+          }
+        }
+      }
+
+      const encodedPass = this.encodeLoginPassword(strategy, password, d.LD || '', sec);
+      attemptsTried.push(strategy);
+
+      const payload = {
+        goformId: 'LOGIN',
+        username: username || 'admin',
+        [passwordField]: encodedPass
+      };
+
+      if (includeAd && d.RD) {
+        const adVal = this.computeZteAdDigest(d.wa_inner_version, d.cr_version, d.RD, sec, loginHints);
+        if (adVal) {
+          payload.AD = adVal;
+        }
+      }
+
+      loginRes = await this.goformSet(payload, false);
+      if (loginRes.ok || loginRes.offline) {
+        break;
+      }
+      // Result '5' means temporary lockout; stop immediately
+      if (loginRes.rawResult === '5') {
+        break;
+      }
+    }
+
+    let failCountAfter = String(d.psw_fail_num_str || '');
+    let lockAfter = String(d.login_lock_time || '');
+    if (loginRes && !loginRes.ok && !loginRes.offline) {
+      const postCheck = await this.goformGet('psw_fail_num_str,login_lock_time', false);
+      if (postCheck.ok && postCheck.data) {
+        failCountAfter = String(postCheck.data.psw_fail_num_str ?? failCountAfter);
+        lockAfter = String(postCheck.data.login_lock_time ?? lockAfter);
+      }
+    }
+
+    this.lastLoginDebug = {
+      scheme: this.scheme,
+      apiType: this.apiType,
+      hadLd: Boolean(d.LD),
+      ldLength: String(d.LD || '').length,
+      ldHasUpper: /[A-F]/.test(String(d.LD || '')),
+      hadRd: Boolean(d.RD),
+      supportSha256Flag: String(d.WEB_ATTR_IF_SUPPORT_SHA256 || ''),
+      attemptsTried,
+      lastRawResult: loginRes?.rawResult || (loginRes?.ok ? '0' : ''),
+      pswFailNum: failCountAfter,
+      loginLockTime: lockAfter,
+      loginHints,
+      loginSnippet
+    };
+
+    if (!loginRes || !loginRes.ok) {
+      this.isAuthenticated = false;
+      const failSuffix = Number(lockAfter) > 0
+        ? ` (تم قفل الدخول مؤقتاً لمدة ${lockAfter} ثانية)`
+        : (failCountAfter ? ` (عدد المحاولات المسجلة: ${failCountAfter})` : '');
+      const reason = loginRes?.rawResult
+        ? `رفض الراوتر تسجيل الدخول (رمز ${loginRes.rawResult})${failSuffix}. تأكد من كلمة مرور الإدارة.`
+        : (loginRes?.error || 'فشل تسجيل الدخول. تأكد من كلمة المرور أو اسم المستخدم.');
+      return {
+        ok: false,
+        errorCode: loginRes?.offline ? (loginRes.errorCode || 'UNREACHABLE') : 'AUTH_REJECTED',
         error: reason
       };
     }
@@ -1060,6 +1270,7 @@ class RouterClient {
       authenticated: this.isAuthenticated,
       networkInfo: net,
       probeResult: probe,
+      lastLoginDebug: this.lastLoginDebug,
       status,
       lte,
       admin

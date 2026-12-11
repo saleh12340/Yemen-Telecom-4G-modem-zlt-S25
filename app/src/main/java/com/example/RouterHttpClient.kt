@@ -102,6 +102,8 @@ class RouterHttpClient(
         val isRouterPage: Boolean = false,
         val htmlTitle: String = "",
         val detectedHints: List<String> = emptyList(),
+        val loginHints: List<String> = emptyList(),
+        val loginSnippet: String = "",
         val authRequired: Boolean = false,
         val sslSelfSigned: Boolean = false,
         val sslCertMismatch: Boolean = false,
@@ -359,11 +361,14 @@ class RouterHttpClient(
             val rootBody = rootRes.body
             val htmlTitle = extractHtmlTitle(rootBody)
             val hints = LinkedHashSet<String>()
+            val loginHints = LinkedHashSet<String>()
             hints.addAll(extractEndpointHints(rootBody))
+            loginHints.addAll(extractLoginHints(rootBody))
+            var loginSnippet = extractLoginSnippet(rootBody)
 
-            val scriptPaths = extractLocalScriptPaths(rootBody).take(2)
+            val scriptPaths = extractLocalScriptPaths(rootBody).take(4)
             for (scriptPath in scriptPaths) {
-                if (hints.contains("/goform/") || hints.contains("/reqproc/")) break
+                if ((hints.contains("/goform/") || hints.contains("/reqproc/")) && loginSnippet.isNotEmpty()) break
                 val scriptRes = executeHttp(
                     method = "GET",
                     ip = cleanIp,
@@ -375,6 +380,10 @@ class RouterHttpClient(
                 )
                 if (scriptRes.ok) {
                     hints.addAll(extractEndpointHints(scriptRes.body))
+                    loginHints.addAll(extractLoginHints(scriptRes.body))
+                    if (loginSnippet.isEmpty()) {
+                        loginSnippet = extractLoginSnippet(scriptRes.body)
+                    }
                 }
             }
 
@@ -394,6 +403,8 @@ class RouterHttpClient(
                     redirectChain = rootRes.redirectChain,
                     htmlTitle = htmlTitle,
                     detectedHints = hints.toList(),
+                    loginHints = loginHints.toList(),
+                    loginSnippet = loginSnippet,
                     transportUsed = rootRes.transportUsed
                 )
             }
@@ -437,6 +448,8 @@ class RouterHttpClient(
                 isRouterPage = isRouterPage,
                 htmlTitle = htmlTitle,
                 detectedHints = hints.toList(),
+                loginHints = loginHints.toList(),
+                loginSnippet = loginSnippet,
                 authRequired = rootRes.status in listOf(401, 403) || effectivePath.contains("login", ignoreCase = true),
                 transportUsed = rootRes.transportUsed
             )
@@ -497,7 +510,7 @@ class RouterHttpClient(
         val baseUrl = buildBaseUrl(scheme, cleanIp, port)
 
         for ((apiType, getPath, postPath) in families) {
-            val query = "$getPath?isTest=false&cmd=wa_inner_version,cr_version,hardware_version,model_name,loginfo,LD&multi_data=1"
+            val query = "$getPath?isTest=false&cmd=wa_inner_version,cr_version,hardware_version,model_name,loginfo,LD,RD,WEB_ATTR_IF_SUPPORT_SHA256&multi_data=1"
             val apiRes = executeHttp(
                 method = "GET",
                 ip = cleanIp,
@@ -1005,7 +1018,15 @@ class RouterHttpClient(
                     result.add(normalized)
                 }
             }
-            return result
+            return result.sortedByDescending { path ->
+                when {
+                    path.contains("login", ignoreCase = true) -> 4
+                    path.contains("service", ignoreCase = true) -> 3
+                    path.contains("main", ignoreCase = true) || path.contains("app", ignoreCase = true) -> 2
+                    path.contains("config", ignoreCase = true) -> 1
+                    else -> 0
+                }
+            }
         }
 
         fun extractEndpointHints(text: String): List<String> {
@@ -1022,6 +1043,44 @@ class RouterHttpClient(
                 "wa_inner_version"
             )
             return patterns.filter { text.contains(it, ignoreCase = true) }
+        }
+
+        fun extractLoginHints(text: String): List<String> {
+            val patterns = listOf(
+                "hex_sha256",
+                "CryptoJS.SHA256",
+                "sha256",
+                "hex_md5",
+                "CryptoJS.MD5",
+                "md5",
+                "toUpperCase",
+                "hexcase=1",
+                "hexcase = 1",
+                "Base64",
+                "encode64",
+                "btoa",
+                "WEB_ATTR_IF_SUPPORT_SHA256",
+                "login_pwd",
+                "\"AD\"",
+                "'AD'",
+                "AD:",
+                "RD",
+                "LD",
+                "csrf_token"
+            )
+            return patterns.filter { text.contains(it, ignoreCase = true) }
+        }
+
+        fun extractLoginSnippet(text: String): String {
+            val idx = text.indexOf("LOGIN").takeIf { it >= 0 }
+                ?: text.indexOf("login_pwd").takeIf { it >= 0 }
+                ?: return ""
+            val start = maxOf(0, idx - 120)
+            val end = minOf(text.length, idx + 240)
+            return text.substring(start, end)
+                .replace(Regex("[\\r\\n\\t]+"), " ")
+                .replace(Regex("\\s{2,}"), " ")
+                .trim()
         }
 
         fun parseRawHttpResponse(rawBytes: ByteArray): ParsedRawHttpResponse {
