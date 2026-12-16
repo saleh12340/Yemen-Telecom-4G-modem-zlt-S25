@@ -2,9 +2,19 @@
     <string name="app_name">ZLT S25 Router Manager</string>
     <string name="btn_back">رجوع</string>
     <string name="btn_reload">إعادة تحميل</string>
+    <string name="btn_network">الشبكة</string>
     <string name="btn_browser">المتصفح</string>
+    <string name="btn_router_home">الرئيسية للراوتر</string>
     <string name="btn_lang_arabic">عربي مترجم</string>
     <string name="btn_lang_english">الأصل EN</string>
     <string name="btn_retry">إعادة المحاولة</string>
+    <string name="btn_switch_scheme">تبديل HTTP/HTTPS</string>
     <string name="error_title">تعذر الاتصال بالراوتر</string>
+    <string name="loading_title">جاري الاتصال بلوحة تحكم ZLT S25</string>
+    <string name="diag_title">حالة الشبكة وإعدادات الاتصال</string>
+    <string name="diag_section_network">تشخيص الشبكة الفعلي</string>
+    <string name="diag_section_gateway">عنوان البوابة والبروتوكول</string>
+    <string name="diag_probe_btn">فحص الوصول للراوتر الآن</string>
+    <string name="diag_apply_btn">حفظ وفتح صفحة الراوتر</string>
+    <string name="diag_clear_session_btn">مسح الكوكيز والجلسة وإعادة التحميل</string>
 </resources>

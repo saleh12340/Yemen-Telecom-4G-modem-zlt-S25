@@ -34,8 +34,10 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -48,13 +50,19 @@ import java.nio.charset.StandardCharsets
 class MainActivity : ComponentActivity() {
 
     private lateinit var connectivityManager: ConnectivityManager
+    private lateinit var preferences: RouterPreferences
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private lateinit var backBtn: Button
     private lateinit var reloadBtn: Button
+    private lateinit var networkBtn: Button
     private lateinit var browserBtn: Button
     private lateinit var translateBtn: Button
-    private lateinit var errorOverlay: LinearLayout
+    private lateinit var statusPillView: TextView
+    private lateinit var dualNetBadgeView: TextView
+    private lateinit var loadingOverlay: LinearLayout
+    private lateinit var loadingUrlView: TextView
+    private lateinit var errorOverlay: ScrollView
     private lateinit var errorMessageView: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -64,6 +72,9 @@ class MainActivity : ComponentActivity() {
     private var isArabicEnabled = true
     private var isActivityDestroyed = false
     private var isPageInErrorState = false
+    private var isInitialLoading = true
+    private var isRouterConnected = false
+    private var lastTranslatedCount = 0
     private var activeGatewayIp = RouterNetworkHelper.DEFAULT_GATEWAY_IP
     private var currentRouterUrl = RouterNetworkHelper.DEFAULT_ROUTER_URL
     private val attemptedSchemes = mutableSetOf<String>()
@@ -79,6 +90,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val delayedTranslateSweepRunnable = Runnable {
+        if (!isActivityDestroyed && !isPageInErrorState && isArabicEnabled) {
+            applyTranslationToLivePage()
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -88,6 +105,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        preferences = RouterPreferences(this)
+        isArabicEnabled = preferences.arabicTranslationEnabled
         amiriTypeface = loadAmiriTypeface()
         translatorScript = loadTranslatorScript()
 
@@ -98,6 +117,8 @@ class MainActivity : ComponentActivity() {
         }
 
         val topBar = buildTopControlBar()
+        refreshTranslateToggleStyle()
+
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -111,44 +132,33 @@ class MainActivity : ComponentActivity() {
         }
 
         webView = createConfiguredWebView()
+        loadingOverlay = buildLoadingOverlay()
         errorOverlay = buildErrorOverlay()
 
         contentFrame.addView(
             webView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        contentFrame.addView(
+            loadingOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         contentFrame.addView(
             errorOverlay,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
         rootLayout.addView(
             topBar,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         rootLayout.addView(
             progressBar,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(3)
-            )
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
         )
         rootLayout.addView(
             contentFrame,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { view, windowInsets ->
@@ -161,7 +171,7 @@ class MainActivity : ComponentActivity() {
         setContentView(rootLayout)
 
         onBackPressedDispatcher.addCallback(this) {
-            if (!isActivityDestroyed && ::webView.isInitialized && webView.canGoBack()) {
+            if (!isActivityDestroyed && ::webView.isInitialized && webView.canGoBack() && !isPageInErrorState) {
                 webView.goBack()
                 updateNavigationUi()
             } else {
@@ -185,7 +195,7 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(COLOR_WHITE)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), dp(6), dp(8), dp(4))
         }
 
         backBtn = createControlButton(getString(R.string.btn_back), isPrimary = false).apply {
@@ -211,40 +221,38 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        networkBtn = createControlButton(getString(R.string.btn_network), isPrimary = false).apply {
+            contentDescription = "حالة الشبكة وإعدادات الراوتر"
+            setOnClickListener { openDiagnosticsScreen() }
+        }
+
         browserBtn = createControlButton(getString(R.string.btn_browser), isPrimary = false).apply {
             contentDescription = "فتح لوحة الراوتر في المتصفح الخارجي"
-            setOnClickListener {
-                openInExternalBrowser(currentRouterUrl)
-            }
+            setOnClickListener { openInExternalBrowser(currentRouterUrl) }
         }
 
         translateBtn = createControlButton(getString(R.string.btn_lang_arabic), isPrimary = true).apply {
             contentDescription = "التبديل بين الترجمة العربية والأصل الإنجليزي"
             setOnClickListener {
                 isArabicEnabled = !isArabicEnabled
+                preferences.arabicTranslationEnabled = isArabicEnabled
                 refreshTranslateToggleStyle()
                 applyTranslationToLivePage()
             }
         }
 
-        val spacer = View(this)
         val btnParams = { marginEndDp: Int ->
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(48)
-            ).apply {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
                 marginEnd = dp(marginEndDp)
             }
         }
 
         barRow.addView(backBtn, btnParams(6))
         barRow.addView(reloadBtn, btnParams(6))
+        barRow.addView(networkBtn, btnParams(6))
         barRow.addView(browserBtn, btnParams(6))
-        barRow.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
-        barRow.addView(
-            translateBtn,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48))
-        )
+        barRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        barRow.addView(translateBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
 
         val scrollWrapper = HorizontalScrollView(this).apply {
             isFillViewport = true
@@ -252,18 +260,80 @@ class MainActivity : ComponentActivity() {
             overScrollMode = View.OVER_SCROLL_NEVER
             addView(
                 barRow,
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
         }
+
+        // Row 2: Compact Live Router Status & Home Shortcut Strip
+        val statusStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(COLOR_STRIP_BG)
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+        }
+
+        statusPillView = TextView(this).apply {
+            typeface = amiriTypeface ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(COLOR_PRIMARY)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            minHeight = dp(48)
+            setPadding(dp(4), 0, dp(4), 0)
+            contentDescription = "عرض حالة الاتصال بالراوتر"
+            setOnClickListener { openDiagnosticsScreen() }
+        }
+
+        dualNetBadgeView = TextView(this).apply {
+            text = "Wi-Fi + 4G"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(COLOR_SUCCESS)
+            visibility = View.GONE
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(COLOR_SUCCESS_SOFT)
+                setStroke(dp(1), COLOR_SUCCESS_BORDER)
+            }
+        }
+
+        val routerHomeBtn = TextView(this).apply {
+            text = getString(R.string.btn_router_home)
+            typeface = amiriTypeface ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(COLOR_PRIMARY)
+            gravity = Gravity.CENTER
+            minWidth = dp(48)
+            minHeight = dp(48)
+            setPadding(dp(10), 0, dp(6), 0)
+            contentDescription = "الانتقال إلى الصفحة الرئيسية للراوتر"
+            setOnClickListener {
+                updateGatewayFromNetwork()
+                startRouterLoad(resetSchemes = true)
+            }
+        }
+
+        statusStrip.addView(statusPillView, LinearLayout.LayoutParams(0, dp(48), 1f))
+        statusStrip.addView(
+            dualNetBadgeView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
+        )
+        statusStrip.addView(routerHomeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
 
         val divider = View(this).apply {
             setBackgroundColor(COLOR_DIVIDER)
         }
 
         barContainer.addView(scrollWrapper)
+        barContainer.addView(
+            View(this).apply { setBackgroundColor(COLOR_DIVIDER) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        )
+        barContainer.addView(statusStrip)
         barContainer.addView(
             divider,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
@@ -281,7 +351,7 @@ class MainActivity : ComponentActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             minWidth = dp(48)
             minHeight = dp(48)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
             stateListAnimator = null
             elevation = 0f
             applyButtonStyle(this, isPrimary)
@@ -313,13 +383,63 @@ class MainActivity : ComponentActivity() {
         applyButtonStyle(translateBtn, isArabicEnabled)
     }
 
-    private fun buildErrorOverlay(): LinearLayout {
+    private fun buildLoadingOverlay(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(COLOR_WHITE)
             setPadding(dp(24), dp(24), dp(24), dp(24))
-            visibility = View.GONE
+            visibility = View.VISIBLE
+
+            val logoView = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.zlt_router_icon)
+                contentDescription = getString(R.string.app_name)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+
+            val titleView = TextView(this@MainActivity).apply {
+                text = getString(R.string.loading_title)
+                typeface = amiriTypeface ?: Typeface.DEFAULT_BOLD
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+                setTextColor(COLOR_DARK_TEXT)
+                gravity = Gravity.CENTER
+            }
+
+            loadingUrlView = TextView(this@MainActivity).apply {
+                text = "الاتصال المباشر عبر Wi-Fi • $currentRouterUrl"
+                typeface = amiriTypeface ?: Typeface.DEFAULT
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(COLOR_MUTED_TEXT)
+                gravity = Gravity.CENTER
+            }
+
+            val spinner = ProgressBar(this@MainActivity).apply {
+                indeterminateTintList = android.content.res.ColorStateList.valueOf(COLOR_PRIMARY)
+            }
+
+            addView(logoView, LinearLayout.LayoutParams(dp(72), dp(72)).apply { bottomMargin = dp(14) })
+            addView(titleView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            })
+            addView(loadingUrlView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(18)
+            })
+            addView(spinner, LinearLayout.LayoutParams(dp(36), dp(36)))
+        }
+    }
+
+    private fun buildErrorOverlay(): ScrollView {
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(COLOR_WHITE)
+            setPadding(dp(24), dp(28), dp(24), dp(28))
+
+            val iconView = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.zlt_router_icon)
+                contentDescription = getString(R.string.app_name)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
 
             val titleView = TextView(this@MainActivity).apply {
                 text = getString(R.string.error_title)
@@ -330,61 +450,105 @@ class MainActivity : ComponentActivity() {
             }
 
             errorMessageView = TextView(this@MainActivity).apply {
-                text = "تعذر الوصول إلى صفحة الراوتر (${RouterNetworkHelper.DEFAULT_GATEWAY_IP}).\nتأكد من الاتصال بشبكة Wi-Fi الخاصة براوتر ZLT S25 ثم أعد المحاولة."
+                text = "تعذر الوصول إلى صفحة الراوتر (${RouterNetworkHelper.DEFAULT_GATEWAY_IP})."
                 typeface = amiriTypeface ?: Typeface.DEFAULT
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
                 setTextColor(COLOR_MUTED_TEXT)
                 gravity = Gravity.CENTER
-                setLineSpacing(dp(4).toFloat(), 1.15f)
+                setLineSpacing(dp(4).toFloat(), 1.18f)
             }
 
-            val actionsRow = LinearLayout(this@MainActivity).apply {
+            val tipsCard = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(COLOR_STRIP_BG)
+                    setStroke(dp(1), COLOR_DIVIDER)
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = "• تأكد من اتصال الهاتف بشبكة Wi-Fi الخاصة براوتر ZLT S25.\n" +
+                        "• يمكنك إبقاء بيانات الهاتف مفعّلة، والتطبيق يوجّه حركة الراوتر عبر Wi-Fi.\n" +
+                        "• إذا تغيّر عنوان الراوتر لديك، اضغط على زر «الشبكة» لتعديله أو فحصه."
+                    typeface = amiriTypeface ?: Typeface.DEFAULT
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextColor(COLOR_MUTED_TEXT)
+                    setLineSpacing(dp(4).toFloat(), 1.15f)
+                })
+            }
+
+            val primaryRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
             }
-
             val retryBtn = createControlButton(getString(R.string.btn_retry), isPrimary = true).apply {
-                setPadding(dp(20), dp(8), dp(20), dp(8))
+                setPadding(dp(18), dp(8), dp(18), dp(8))
                 setOnClickListener {
                     updateGatewayFromNetwork()
                     startRouterLoad(resetSchemes = true)
                 }
             }
-
-            val openExtBtn = createControlButton("فتح في المتصفح", isPrimary = false).apply {
-                setPadding(dp(18), dp(8), dp(18), dp(8))
+            val switchSchemeBtn = createControlButton(getString(R.string.btn_switch_scheme), isPrimary = false).apply {
+                setPadding(dp(14), dp(8), dp(14), dp(8))
                 setOnClickListener {
-                    openInExternalBrowser(currentRouterUrl)
+                    val altUrl = RouterNetworkHelper.buildAlternateSchemeUrl(currentRouterUrl, activeGatewayIp)
+                    currentRouterUrl = altUrl
+                    hideRouterConnectionError()
+                    showInitialLoading(altUrl)
+                    webView.loadUrl(altUrl)
                 }
             }
-
-            actionsRow.addView(
+            primaryRow.addView(
                 retryBtn,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
-                    marginEnd = dp(10)
-                }
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginEnd = dp(8) }
             )
-            actionsRow.addView(
+            primaryRow.addView(
+                switchSchemeBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48))
+            )
+
+            val secondaryRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            val diagBtn = createControlButton("فحص الشبكة والعنوان", isPrimary = false).apply {
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener { openDiagnosticsScreen() }
+            }
+            val openExtBtn = createControlButton("فتح في المتصفح", isPrimary = false).apply {
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener { openInExternalBrowser(currentRouterUrl) }
+            }
+            secondaryRow.addView(
+                diagBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginEnd = dp(8) }
+            )
+            secondaryRow.addView(
                 openExtBtn,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48))
             )
 
-            addView(
-                titleView,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(10)
-                }
-            )
-            addView(
-                errorMessageView,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(20)
-                }
-            )
-            addView(
-                actionsRow,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            )
+            addView(iconView, LinearLayout.LayoutParams(dp(64), dp(64)).apply { bottomMargin = dp(12) })
+            addView(titleView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            })
+            addView(errorMessageView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            })
+            addView(tipsCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(18)
+            })
+            addView(primaryRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            })
+            addView(secondaryRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        return ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(COLOR_WHITE)
+            visibility = View.GONE
+            addView(inner)
         }
     }
 
@@ -426,6 +590,9 @@ class MainActivity : ComponentActivity() {
                     } else {
                         progressBar.visibility = View.GONE
                     }
+                    if (newProgress >= 35 && isInitialLoading) {
+                        hideInitialLoading()
+                    }
                 }
             }
 
@@ -465,7 +632,6 @@ class MainActivity : ComponentActivity() {
                         currentRouterUrl = url
                         return false
                     }
-                    // Open external non-LAN links in device browser without breaking router session
                     openInExternalBrowser(url)
                     return true
                 }
@@ -478,7 +644,17 @@ class MainActivity : ComponentActivity() {
                             attemptedSchemes.add(it)
                         }
                     }
+                    updateStatusStrip()
                     updateNavigationUi()
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!isActivityDestroyed && !url.isNullOrBlank() && RouterNetworkHelper.isLocalRouterUrl(url)) {
+                        currentRouterUrl = url
+                        scheduleTranslationSweeps()
+                        updateNavigationUi()
+                    }
                 }
 
                 override fun onReceivedSslError(
@@ -506,12 +682,16 @@ class MainActivity : ComponentActivity() {
                     val currentScheme = RouterNetworkHelper.extractScheme(failingUrl)
                     val altScheme = if (currentScheme == "https") "http" else "https"
 
-                    if (!attemptedSchemes.contains(altScheme) && RouterNetworkHelper.isPrivateLanIp(activeGatewayIp)) {
+                    if (preferences.preferredScheme == RouterPreferences.SCHEME_AUTO &&
+                        !attemptedSchemes.contains(altScheme) &&
+                        RouterNetworkHelper.isPrivateLanIp(activeGatewayIp)
+                    ) {
                         attemptedSchemes.add(altScheme)
                         val altUrl = RouterNetworkHelper.buildAlternateSchemeUrl(failingUrl, activeGatewayIp)
                         currentRouterUrl = altUrl
                         mainHandler.post {
                             if (!isActivityDestroyed && ::webView.isInitialized) {
+                                updateStatusStrip()
                                 webView.loadUrl(altUrl)
                             }
                         }
@@ -524,19 +704,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                override fun onReceivedHttpError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    errorResponse: WebResourceResponse?
-                ) {
-                    super.onReceivedHttpError(view, request, errorResponse)
-                }
-
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (isActivityDestroyed) return
+                    hideInitialLoading()
                     if (!url.isNullOrBlank() && RouterNetworkHelper.isLocalRouterUrl(url)) {
                         currentRouterUrl = url
+                        isRouterConnected = true
                         hideRouterConnectionError()
                     }
                     try {
@@ -544,6 +718,8 @@ class MainActivity : ComponentActivity() {
                     } catch (_: Exception) {
                     }
                     applyTranslationToLivePage()
+                    scheduleTranslationSweeps()
+                    updateStatusStrip()
                     updateNavigationUi()
                 }
 
@@ -562,25 +738,89 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openDiagnosticsScreen() {
+        if (isActivityDestroyed) return
+        updateGatewayFromNetwork()
+        RouterDiagnosticsDialog.show(
+            context = this,
+            amiriTypeface = amiriTypeface,
+            connectivityManager = connectivityManager,
+            wifiNetwork = currentWifiNetwork,
+            activeGatewayIp = activeGatewayIp,
+            activeUrl = currentRouterUrl,
+            translatedCount = lastTranslatedCount,
+            preferences = preferences,
+            onApplySettings = { _, _ ->
+                updateGatewayFromNetwork()
+                startRouterLoad(resetSchemes = true)
+            },
+            onClearSession = { clearRouterSessionAndReload() }
+        )
+    }
+
+    private fun clearRouterSessionAndReload() {
+        try {
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+        } catch (_: Exception) {
+        }
+        if (::webView.isInitialized) {
+            webView.clearCache(true)
+            webView.clearHistory()
+        }
+        startRouterLoad(resetSchemes = true)
+    }
+
     private fun startRouterLoad(resetSchemes: Boolean) {
         if (isActivityDestroyed || !::webView.isInitialized) return
         if (resetSchemes) {
             attemptedSchemes.clear()
         }
+        isRouterConnected = false
         hideRouterConnectionError()
         bindActiveWifiToProcess()
 
         if (currentWifiNetwork == null && !hasAnyNetworkTransport()) {
+            hideInitialLoading()
             showRouterConnectionError("لا يوجد اتصال بشبكة Wi-Fi")
             return
         }
 
-        val scheme = RouterNetworkHelper.extractScheme(currentRouterUrl).takeIf { it == "http" || it == "https" }
-            ?: "http"
+        val scheme = when (preferences.preferredScheme) {
+            RouterPreferences.SCHEME_HTTP -> "http"
+            RouterPreferences.SCHEME_HTTPS -> "https"
+            else -> RouterNetworkHelper.extractScheme(currentRouterUrl)
+                .takeIf { it == "http" || it == "https" } ?: "http"
+        }
         val targetUrl = RouterNetworkHelper.buildRouterUrl(scheme, activeGatewayIp, "/")
         currentRouterUrl = targetUrl
         attemptedSchemes.add(scheme)
+        showInitialLoading(targetUrl)
+        updateStatusStrip()
         webView.loadUrl(targetUrl)
+    }
+
+    private fun showInitialLoading(targetUrl: String) {
+        isInitialLoading = true
+        if (::loadingUrlView.isInitialized) {
+            loadingUrlView.text = "الاتصال المباشر عبر Wi-Fi • $targetUrl"
+        }
+        if (::loadingOverlay.isInitialized) {
+            loadingOverlay.visibility = View.VISIBLE
+        }
+    }
+
+    private fun hideInitialLoading() {
+        isInitialLoading = false
+        if (::loadingOverlay.isInitialized) {
+            loadingOverlay.visibility = View.GONE
+        }
+    }
+
+    private fun scheduleTranslationSweeps() {
+        mainHandler.removeCallbacks(delayedTranslateSweepRunnable)
+        mainHandler.postDelayed(delayedTranslateSweepRunnable, 350L)
+        mainHandler.postDelayed(delayedTranslateSweepRunnable, 1100L)
     }
 
     private fun applyTranslationToLivePage() {
@@ -591,22 +831,50 @@ class MainActivity : ComponentActivity() {
               try {
                 window.__zltDesiredArabic = $desiredFlag;
                 if (window.__zltTranslator) {
-                  window.__zltTranslator.setEnabled($desiredFlag);
+                  return window.__zltTranslator.setEnabled($desiredFlag);
                 } else {
                   $translatorScript
+                  return window.__zltTranslator ? window.__zltTranslator.getTranslatedCount() : 0;
                 }
-              } catch (e) {}
+              } catch (e) { return 0; }
             })();
         """.trimIndent()
         webView.post {
             if (!isActivityDestroyed && ::webView.isInitialized) {
-                webView.evaluateJavascript(payload, null)
+                webView.evaluateJavascript(payload) { res ->
+                    lastTranslatedCount = res?.trim()?.toIntOrNull() ?: lastTranslatedCount
+                }
             }
         }
     }
 
+    private fun updateStatusStrip() {
+        if (!::statusPillView.isInitialized || !::dualNetBadgeView.isInitialized) return
+        val schemeLabel = RouterNetworkHelper.extractScheme(currentRouterUrl)
+            .uppercase()
+            .ifBlank { "HTTP" }
+        when {
+            isPageInErrorState -> {
+                statusPillView.setTextColor(COLOR_DANGER)
+                statusPillView.text = "● تعذر الوصول • $activeGatewayIp"
+            }
+            isRouterConnected -> {
+                statusPillView.setTextColor(COLOR_SUCCESS)
+                statusPillView.text = "● متصل بالراوتر • $activeGatewayIp ($schemeLabel)"
+            }
+            else -> {
+                statusPillView.setTextColor(COLOR_PRIMARY)
+                statusPillView.text = "● جاري الاتصال • $activeGatewayIp ($schemeLabel)"
+            }
+        }
+        val dualActive = currentWifiNetwork != null && RouterNetworkHelper.hasMobileDataNetwork(connectivityManager)
+        dualNetBadgeView.visibility = if (dualActive) View.VISIBLE else View.GONE
+    }
+
     private fun showRouterConnectionError(reason: String) {
         if (isActivityDestroyed) return
+        hideInitialLoading()
+        isRouterConnected = false
         isPageInErrorState = true
         progressBar.visibility = View.GONE
         errorMessageView.text =
@@ -614,6 +882,7 @@ class MainActivity : ComponentActivity() {
             "تأكد من اتصالك بشبكة Wi-Fi الخاصة براوتر ZLT S25 وتشغيل الجهاز.\n" +
             "التفاصيل: $reason"
         errorOverlay.visibility = View.VISIBLE
+        updateStatusStrip()
         updateNavigationUi()
     }
 
@@ -647,7 +916,13 @@ class MainActivity : ComponentActivity() {
     private fun updateGatewayFromNetwork() {
         val wifiNet = RouterNetworkHelper.findActiveWifiNetwork(connectivityManager, currentWifiNetwork)
         currentWifiNetwork = wifiNet
-        activeGatewayIp = RouterNetworkHelper.resolveGatewayIp(connectivityManager, wifiNet)
+        val customIp = preferences.customGatewayIp
+        activeGatewayIp = if (customIp.isNotEmpty()) {
+            customIp
+        } else {
+            RouterNetworkHelper.resolveGatewayIp(connectivityManager, wifiNet)
+        }
+        updateStatusStrip()
     }
 
     private fun bindActiveWifiToProcess() {
@@ -703,6 +978,7 @@ class MainActivity : ComponentActivity() {
                             connectivityManager.bindProcessToNetwork(null)
                         } catch (_: Exception) {
                         }
+                        updateStatusStrip()
                     }
                 }
             }
@@ -784,6 +1060,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         isActivityDestroyed = true
         mainHandler.removeCallbacks(pendingReconnectRunnable)
+        mainHandler.removeCallbacks(delayedTranslateSweepRunnable)
         wifiNetworkCallback?.let {
             try {
                 connectivityManager.unregisterNetworkCallback(it)
@@ -808,11 +1085,16 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private val COLOR_WHITE = Color.parseColor("#FFFFFF")
+        private val COLOR_STRIP_BG = Color.parseColor("#F8FAFC")
         private val COLOR_PRIMARY = Color.parseColor("#0052CC")
         private val COLOR_DARK_TEXT = Color.parseColor("#0F172A")
         private val COLOR_MUTED_TEXT = Color.parseColor("#334155")
         private val COLOR_SURFACE_LIGHT = Color.parseColor("#F1F5F9")
         private val COLOR_BORDER = Color.parseColor("#CBD5E1")
         private val COLOR_DIVIDER = Color.parseColor("#D8E2EF")
+        private val COLOR_SUCCESS = Color.parseColor("#047857")
+        private val COLOR_SUCCESS_SOFT = Color.parseColor("#ECFDF5")
+        private val COLOR_SUCCESS_BORDER = Color.parseColor("#A7F3D0")
+        private val COLOR_DANGER = Color.parseColor("#B91C1C")
     }
 }

@@ -4,13 +4,40 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import java.net.URI
+import java.net.URL
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+data class NetworkDiagnosticSnapshot(
+    val wifiConnected: Boolean,
+    val wifiBoundToProcess: Boolean,
+    val mobileDataAvailable: Boolean,
+    val localWifiIp: String,
+    val detectedGatewayIp: String
+)
+
+data class RouterProbeResult(
+    val reachable: Boolean,
+    val url: String,
+    val statusCode: Int,
+    val latencyMs: Long,
+    val errorMessage: String
+)
 
 /**
  * Pure helper functions for identifying the ZLT S25 Wi-Fi network, discovering the
- * local gateway without requesting location permissions, and managing HTTP/HTTPS fallback.
+ * local gateway without requesting location permissions, probing real reachability,
+ * and managing HTTP/HTTPS fallback.
  */
 object RouterNetworkHelper {
 
@@ -127,6 +154,25 @@ object RouterNetworkHelper {
         }
     }
 
+    fun resolveLocalWifiIp(cm: ConnectivityManager, wifiNetwork: Network?): String {
+        if (wifiNetwork != null) {
+            try {
+                val lp = cm.getLinkProperties(wifiNetwork)
+                if (lp != null) {
+                    for (linkAddr in lp.linkAddresses) {
+                        val addr = linkAddr.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress.orEmpty()
+                            if (isPrivateLanIp(ip)) return ip
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return ""
+    }
+
     fun resolveGatewayIp(cm: ConnectivityManager, wifiNetwork: Network?): String {
         if (wifiNetwork != null) {
             try {
@@ -186,5 +232,115 @@ object RouterNetworkHelper {
         }
 
         return DEFAULT_GATEWAY_IP
+    }
+
+    fun hasMobileDataNetwork(cm: ConnectivityManager): Boolean {
+        return try {
+            @Suppress("DEPRECATION")
+            val networks = cm.allNetworks
+            networks.any { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun collectDiagnostics(
+        cm: ConnectivityManager,
+        preferredWifiNet: Network?
+    ): NetworkDiagnosticSnapshot {
+        val wifiNet = findActiveWifiNetwork(cm, preferredWifiNet)
+        val boundNet = try {
+            cm.boundNetworkForProcess
+        } catch (_: Exception) {
+            null
+        }
+        return NetworkDiagnosticSnapshot(
+            wifiConnected = wifiNet != null,
+            wifiBoundToProcess = wifiNet != null && boundNet == wifiNet,
+            mobileDataAvailable = hasMobileDataNetwork(cm),
+            localWifiIp = resolveLocalWifiIp(cm, wifiNet),
+            detectedGatewayIp = resolveGatewayIp(cm, wifiNet)
+        )
+    }
+
+    /**
+     * Real reachability check over the Wi-Fi Network object (even while mobile data is enabled).
+     * Never simulates results.
+     */
+    fun probeRouterReachability(
+        wifiNetwork: Network?,
+        gatewayIp: String,
+        preferredScheme: String
+    ): RouterProbeResult {
+        val cleanIp = gatewayIp.takeIf { isPrivateLanIp(it) } ?: DEFAULT_GATEWAY_IP
+        val schemesToTry = when (preferredScheme.lowercase()) {
+            "http" -> listOf("http")
+            "https" -> listOf("https")
+            else -> listOf("http", "https")
+        }
+
+        var lastError = "تعذر الوصول"
+        for (scheme in schemesToTry) {
+            val targetUrl = buildRouterUrl(scheme, cleanIp, "/")
+            val startedAt = System.currentTimeMillis()
+            var conn: HttpURLConnection? = null
+            try {
+                // Quick TCP port check over explicit Wi-Fi socketFactory first
+                val port = if (scheme == "https") 443 else 80
+                val socket = wifiNetwork?.socketFactory?.createSocket() ?: Socket()
+                socket.use { s ->
+                    s.connect(InetSocketAddress(cleanIp, port), 2500)
+                }
+
+                val urlObj = URL(targetUrl)
+                conn = (if (wifiNetwork != null) {
+                    wifiNetwork.openConnection(urlObj)
+                } else {
+                    urlObj.openConnection()
+                }) as HttpURLConnection
+
+                conn.connectTimeout = 3000
+                conn.readTimeout = 3000
+                conn.instanceFollowRedirects = false
+                conn.requestMethod = "GET"
+
+                if (conn is HttpsURLConnection && shouldProceedLocalSsl(targetUrl)) {
+                    val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                    })
+                    val sslCtx = SSLContext.getInstance("TLS")
+                    sslCtx.init(null, trustAll, SecureRandom())
+                    conn.sslSocketFactory = sslCtx.socketFactory
+                    conn.setHostnameVerifier { hostname, _ -> isPrivateLanIp(hostname) }
+                }
+
+                val code = conn.responseCode
+                val latency = System.currentTimeMillis() - startedAt
+                return RouterProbeResult(
+                    reachable = true,
+                    url = targetUrl,
+                    statusCode = code,
+                    latencyMs = latency,
+                    errorMessage = ""
+                )
+            } catch (ex: Exception) {
+                lastError = ex.localizedMessage ?: ex.javaClass.simpleName
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+        return RouterProbeResult(
+            reachable = false,
+            url = buildRouterUrl(schemesToTry.first(), cleanIp, "/"),
+            statusCode = 0,
+            latencyMs = 0L,
+            errorMessage = lastError
+        )
     }
 }

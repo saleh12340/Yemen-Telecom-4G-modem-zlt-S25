@@ -8,14 +8,26 @@ const {
   isTechnicalOrProtectedValue
 } = require('../app/src/main/assets/www/js/router-translator.js');
 
-test('translateTextValue translates common ZLT S25 labels and preserves colons and spacing', () => {
+test('translateTextValue translates common ZLT S25 phrases and preserves colons and spacing', () => {
   assert.equal(translateTextValue('Login'), 'تسجيل الدخول');
   assert.equal(translateTextValue('  Connected  '), '  متصل  ');
-  assert.equal(translateTextValue('WAN IP Address:'), 'عنوان WAN IP:');
+  assert.equal(translateTextValue('WAN IP Information:'), 'معلومات WAN IP:');
+  assert.equal(translateTextValue('Internet Traffic Statistics'), 'إحصائيات حركة الإنترنت');
+  assert.equal(translateTextValue('LTE Signal Information'), 'معلومات إشارة LTE');
+  assert.equal(translateTextValue('Platform Version'), 'إصدار المنصة');
   assert.equal(translateTextValue('Connected Devices (4)'), 'الأجهزة المتصلة (4)');
   assert.equal(translateTextValue('Band 28'), 'النطاق Band 28');
   assert.equal(translateTextValue('Quick Settings'), 'الإعدادات السريعة');
   assert.equal(translateTextValue('Firewall'), 'جدار الحماية');
+});
+
+test('translateTextValue handles unseen multi-word combinations, slash pairs, and inline key-value labels', () => {
+  assert.equal(translateTextValue('Save / Apply'), 'حفظ / تطبيق');
+  assert.equal(translateTextValue('Network Mode: LTE'), 'وضع الشبكة: LTE');
+  assert.equal(translateTextValue('IPv4 Status: Connected'), 'حالة IPv4: متصل');
+  assert.equal(translateTextValue('2.4G Wireless Security'), 'الأمان اللاسلكي (2.4G)');
+  const unseen = translateTextValue('Remote Management Port');
+  assert.ok(unseen && unseen.includes('الإدارة عن بُعد') && unseen.includes('منفذ'));
 });
 
 test('isTechnicalOrProtectedValue protects IPs, DNS, MAC, IMEI, signal numbers, and firmware IDs', () => {
@@ -25,6 +37,7 @@ test('isTechnicalOrProtectedValue protects IPs, DNS, MAC, IMEI, signal numbers, 
   assert.equal(isTechnicalOrProtectedValue('-85 dBm'), true);
   assert.equal(isTechnicalOrProtectedValue('18.4 Mbps'), true);
   assert.equal(isTechnicalOrProtectedValue('860123456789012'), true);
+  assert.equal(isTechnicalOrProtectedValue('V3T/512M'), true);
   assert.equal(isTechnicalOrProtectedValue('Platform Version'), false);
 });
 
@@ -33,7 +46,7 @@ test('normalizeDigitsToLatin converts Arabic-Indic digits to Western 0-9', () =>
   assert.equal(normalizeDigitsToLatin('۰۱۲۳۴۵۶۷۸۹'), '0123456789');
 });
 
-test('RouterPageTranslator translates DOM safely, preserves input values, and restores English on toggle', () => {
+test('RouterPageTranslator translates DOM, document.title, aria-label, preserves input values, and restores English on toggle', () => {
   function makeTextNode(val, parent) {
     return { nodeType: 3, nodeValue: val, parentElement: parent };
   }
@@ -55,7 +68,7 @@ test('RouterPageTranslator translates DOM safely, preserves input values, and re
     tagName: 'INPUT',
     type: 'submit',
     value: 'Login',
-    attrs: new Map(),
+    attrs: new Map([['aria-label', 'Login']]),
     classList: classSet(),
     hasAttribute(k) { return this.attrs.has(k); },
     getAttribute(k) { return this.attrs.get(k); },
@@ -75,11 +88,13 @@ test('RouterPageTranslator translates DOM safely, preserves input values, and re
 
   const nodes = [titleText, statusText, ipText];
   const fakeDoc = {
+    title: 'Router Management',
     head: {
       appendChild() {}
     },
     body: {
-      querySelectorAll() {
+      querySelectorAll(sel) {
+        if (sel === 'iframe') return [];
         return [loginBtnEl, passInputEl];
       }
     },
@@ -99,18 +114,16 @@ test('RouterPageTranslator translates DOM safely, preserves input values, and re
       };
     }
   };
-  fakeDoc.body.querySelectorAll = (sel) => {
-    if (sel === 'iframe') return [];
-    return [loginBtnEl, passInputEl];
-  };
 
   const translator = new RouterPageTranslator(fakeDoc);
-  translator.run(true);
+  const count = translator.run(true);
 
+  assert.ok(count >= 4);
   assert.equal(titleText.nodeValue, 'إعدادات النظام');
   assert.equal(statusText.nodeValue, 'متصل');
   assert.equal(ipText.nodeValue, '192.168.0.1');
   assert.equal(loginBtnEl.value, 'تسجيل الدخول');
+  assert.equal(loginBtnEl.getAttribute('aria-label'), 'تسجيل الدخول');
   assert.equal(passInputEl.value, 'MySecretPass123');
   assert.equal(passInputEl.getAttribute('placeholder'), 'أدخل كلمة المرور');
 
@@ -119,6 +132,8 @@ test('RouterPageTranslator translates DOM safely, preserves input values, and re
   assert.equal(titleText.nodeValue, 'System Settings');
   assert.equal(statusText.nodeValue, 'Connected');
   assert.equal(loginBtnEl.value, 'Login');
+  assert.equal(loginBtnEl.getAttribute('aria-label'), 'Login');
   assert.equal(passInputEl.value, 'MySecretPass123');
   assert.equal(passInputEl.getAttribute('placeholder'), 'Enter Password');
+  assert.equal(fakeDoc.title, 'Router Management');
 });
