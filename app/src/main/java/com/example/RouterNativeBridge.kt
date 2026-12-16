@@ -451,21 +451,33 @@ class RouterNativeBridge(
 
     @JavascriptInterface
     fun sha256Hex(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val hash = digest.digest(input.toByteArray(StandardCharsets.UTF_8))
-        return hash.joinToString("") { "%02x".format(it) }
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val hash = digest.digest(input.toByteArray(StandardCharsets.UTF_8))
+            hash.joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     @JavascriptInterface
     fun md5Hex(input: String): String {
-        val digest = MessageDigest.getInstance("MD5")
-        val hash = digest.digest(input.toByteArray(StandardCharsets.UTF_8))
-        return hash.joinToString("") { "%02x".format(it) }
+        return try {
+            val digest = MessageDigest.getInstance("MD5")
+            val hash = digest.digest(input.toByteArray(StandardCharsets.UTF_8))
+            hash.joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     @JavascriptInterface
     fun base64Encode(input: String): String {
-        return Base64.encodeToString(input.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+        return try {
+            Base64.encodeToString(input.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     @JavascriptInterface

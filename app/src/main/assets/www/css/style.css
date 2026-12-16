@@ -141,17 +141,20 @@ header {
   display: inline-block;
 }
 
-.badge.connected {
+.badge.connected,
+.badge.success {
   background: rgba(27, 135, 63, 0.14);
   color: var(--success);
 }
 
-.badge.disconnected {
+.badge.disconnected,
+.badge.danger {
   background: rgba(198, 40, 40, 0.14);
   color: var(--danger);
 }
 
-.badge.simulated {
+.badge.simulated,
+.badge.warning {
   background: rgba(199, 106, 0, 0.14);
   color: var(--warning);
 }
@@ -165,8 +168,8 @@ header {
   background: var(--surface-alt);
   border: 1px solid var(--border-color);
   color: var(--text-main);
-  min-width: 40px;
-  min-height: 40px;
+  min-width: 48px;
+  min-height: 48px;
   border-radius: 9px;
   display: inline-flex;
   align-items: center;
@@ -394,7 +397,7 @@ nav.bottom-nav::-webkit-scrollbar {
   color: #ffffff;
   border: none;
   border-radius: 9px;
-  min-height: 44px;
+  min-height: 48px;
   padding: 10px 14px;
   font-size: 0.86rem;
   font-weight: 700;
@@ -417,8 +420,8 @@ nav.bottom-nav::-webkit-scrollbar {
 }
 
 .btn-sm {
-  min-height: 36px;
-  padding: 6px 12px;
+  min-height: 42px;
+  padding: 8px 14px;
   font-size: 0.78rem;
   width: auto;
 }
@@ -551,8 +554,9 @@ nav.bottom-nav::-webkit-scrollbar {
   inset: 0;
   background: rgba(15, 23, 42, 0.58);
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
+  overflow-y: auto;
   padding: 16px;
   z-index: 1000;
   opacity: 0;
@@ -572,7 +576,8 @@ nav.bottom-nav::-webkit-scrollbar {
   padding: 18px;
   width: 100%;
   max-width: 420px;
-  max-height: 90vh;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
   overflow-y: auto;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
 }
@@ -592,10 +597,13 @@ nav.bottom-nav::-webkit-scrollbar {
 .close-modal {
   background: var(--surface-alt);
   border: 1px solid var(--border-color);
-  width: 36px;
-  height: 36px;
+  min-width: 48px;
+  min-height: 48px;
   border-radius: 8px;
-  font-size: 1.1rem;
+  font-size: 1.2rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-main);
   cursor: pointer;
 }

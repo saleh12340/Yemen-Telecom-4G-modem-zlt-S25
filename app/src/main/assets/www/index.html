@@ -2,7 +2,7 @@
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content">
   <title>إدارة راوتر ZLT S25</title>
   <link rel="stylesheet" href="css/style.css">
 </head>
@@ -151,7 +151,7 @@
         <div class="card-title">إعدادات نقطة الوصول (APN)</div>
         <div class="form-group">
           <label class="form-label" for="apn-name">اسم نقطة الوصول (APN)</label>
-          <input type="text" class="form-control ltr-num" id="apn-name" placeholder="مثال: yementelecom">
+          <input type="text" class="form-control ltr-num" id="apn-name" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="مثال: yementelecom">
         </div>
         <div class="form-group">
           <label class="form-label" for="apn-auth">نوع المصادقة</label>
@@ -198,12 +198,12 @@
         </div>
         <div class="form-group">
           <label class="form-label" for="wifi-ssid">اسم الشبكة (SSID)</label>
-          <input type="text" class="form-control ltr-num" id="wifi-ssid" maxlength="32">
+          <input type="text" class="form-control ltr-num" id="wifi-ssid" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
         </div>
         <div class="form-group">
           <label class="form-label" for="wifi-pass">كلمة المرور (8 أحرف فأكثر)</label>
           <div class="input-with-action">
-            <input type="password" class="form-control ltr-num" id="wifi-pass" maxlength="63">
+            <input type="password" class="form-control ltr-num" id="wifi-pass" maxlength="63" autocomplete="off" autocapitalize="off" spellcheck="false">
             <button class="icon-btn" type="button" onclick="window.togglePasswordVisibility('wifi-pass')" aria-label="إظهار كلمة المرور">👁</button>
           </div>
         </div>
@@ -310,7 +310,7 @@
         <div class="card-title">إرسال رسالة جديدة (SMS)</div>
         <div class="form-group">
           <label class="form-label" for="sms-to">رقم المستلم</label>
-          <input type="tel" class="form-control ltr-num" id="sms-to" placeholder="مثال: 123 أو 77xxxxxxx">
+          <input type="tel" inputmode="tel" class="form-control ltr-num" id="sms-to" autocomplete="off" placeholder="مثال: 123 أو 77xxxxxxx">
         </div>
         <div class="form-group">
           <label class="form-label" for="sms-body">نص الرسالة</label>
@@ -360,7 +360,7 @@
         <div class="form-group">
           <label class="form-label" for="usage-alert-gb">حد التنبيه الشهري (GB)</label>
           <div class="input-with-action">
-            <input type="number" class="form-control ltr-num" id="usage-alert-gb" min="1" max="2000" value="100">
+            <input type="number" inputmode="numeric" class="form-control ltr-num" id="usage-alert-gb" min="1" max="2000" value="100">
             <button class="btn btn-sm" type="button" onclick="window.saveUsageAlert()">حفظ</button>
           </div>
         </div>
@@ -386,7 +386,7 @@
         <div class="form-group">
           <label class="form-label" for="admin-new-pass">تغيير كلمة مرور مسؤول الراوتر</label>
           <div class="input-with-action">
-            <input type="password" class="form-control ltr-num" id="admin-new-pass" placeholder="كلمة المرور الجديدة">
+            <input type="password" class="form-control ltr-num" id="admin-new-pass" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="كلمة المرور الجديدة">
             <button class="btn btn-sm btn-secondary" type="button" onclick="window.changeAdminPassword()">تغيير</button>
           </div>
         </div>
@@ -428,7 +428,7 @@
         <div class="form-group">
           <label class="form-label" for="settings-ip-input">عنوان IP الراوتر (Gateway)</label>
           <div class="input-with-action">
-            <input type="text" class="form-control ltr-num" id="settings-ip-input" placeholder="192.168.0.1">
+            <input type="text" inputmode="decimal" class="form-control ltr-num" id="settings-ip-input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.0.1">
             <button class="btn btn-sm btn-secondary" type="button" onclick="window.runAutoDiscovery(true)">اكتشاف تلقائي</button>
           </div>
         </div>
@@ -480,7 +480,7 @@
       <div class="card">
         <div class="card-title">معلومات التطبيق</div>
         <table class="info-table">
-          <tr><th>اسم التطبيق</th><td>إدارة ZLT S25</td></tr>
+          <tr><th>اسم التطبيق</th><td class="ltr-num">ZLT S25 Router Manager</td></tr>
           <tr><th>الإصدار</th><td id="app-version-label" class="ltr-num">1.0</td></tr>
           <tr><th>دعم Android</th><td id="app-android-sdk" class="ltr-num">API 26+</td></tr>
         </table>
@@ -553,16 +553,16 @@
       </div>
       <div class="form-group">
         <label class="form-label" for="auth-ip">عنوان IP الراوتر</label>
-        <input type="text" class="form-control ltr-num" id="auth-ip" placeholder="192.168.0.1">
+        <input type="text" inputmode="decimal" class="form-control ltr-num" id="auth-ip" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.0.1">
       </div>
       <div class="form-group">
         <label class="form-label" for="auth-user">اسم المستخدم</label>
-        <input type="text" class="form-control ltr-num" id="auth-user" value="admin">
+        <input type="text" class="form-control ltr-num" id="auth-user" value="admin" autocomplete="username" autocapitalize="off" spellcheck="false">
       </div>
       <div class="form-group">
         <label class="form-label" for="auth-pass">كلمة مرور الإدارة</label>
         <div class="input-with-action">
-          <input type="password" class="form-control ltr-num" id="auth-pass" placeholder="أدخل كلمة المرور">
+          <input type="password" class="form-control ltr-num" id="auth-pass" autocomplete="current-password" autocapitalize="off" spellcheck="false" placeholder="أدخل كلمة المرور">
           <button class="icon-btn" type="button" onclick="window.togglePasswordVisibility('auth-pass')" aria-label="إظهار كلمة المرور">👁</button>
         </div>
       </div>

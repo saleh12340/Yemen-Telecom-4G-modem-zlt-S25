@@ -254,3 +254,11 @@ test('RouterClient login supports uppercase SHA-256 + AD digest and avoids brute
   assert.equal(postAttemptedWhileLocked, false);
 });
 
+test('SecurityManager normalizes Arabic-Indic digits to English 0-9 for IP validation', () => {
+  const sec = new SecurityManager();
+  assert.equal(sec.normalizeLatinDigits('١٩٢.١٦٨.٠.١'), '192.168.0.1');
+  assert.equal(sec.normalizeLatinDigits('۱۰.۰.۰.۱'), '10.0.0.1');
+  assert.equal(sec.isValidPrivateIp('١٩٢.١٦٨.٠.١'), true);
+  assert.equal(sec.isValidPrivateIp('8.8.8.8'), false);
+});
+

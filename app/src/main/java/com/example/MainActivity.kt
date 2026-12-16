@@ -7,9 +7,17 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -26,14 +34,21 @@ class MainActivity : ComponentActivity() {
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var nativeBridge: RouterNativeBridge
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isActivityDestroyed = false
+    private val pendingNetworkNotifyRunnable = Runnable {
+        if (!isActivityDestroyed && ::webView.isInitialized) {
+            try {
+                webView.evaluateJavascript("window.onNetworkStateChanged && window.onNetworkStateChanged()", null)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        if (::webView.isInitialized) {
-            webView.post {
-                webView.evaluateJavascript("window.onNetworkStateChanged && window.onNetworkStateChanged()", null)
-            }
-        }
+        notifyJsNetworkChanged()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -67,6 +82,15 @@ class MainActivity : ComponentActivity() {
                 useWideViewPort = true
             }
 
+            val currentWebView = this
+            try {
+                CookieManager.getInstance().apply {
+                    setAcceptCookie(true)
+                    setAcceptThirdPartyCookies(currentWebView, true)
+                }
+            } catch (_: Exception) {
+            }
+
             addJavascriptInterface(nativeBridge, "AndroidRouterBridge")
 
             webViewClient = object : WebViewClient() {
@@ -77,6 +101,57 @@ class MainActivity : ComponentActivity() {
                     val url = request?.url?.toString() ?: return true
                     // Strictly confine WebView navigation to bundled local assets
                     return !url.startsWith("file:///android_asset/www/")
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: SslErrorHandler?,
+                    error: SslError?
+                ) {
+                    // Never bypass TLS verification silently in WebView
+                    handler?.cancel()
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true && !isActivityDestroyed) {
+                        val msg = (error?.description?.toString() ?: "تعذر تحميل واجهة التطبيق")
+                            .replace("'", "\\'")
+                        mainHandler.post {
+                            if (!isActivityDestroyed && ::webView.isInitialized) {
+                                webView.evaluateJavascript(
+                                    "window.onWebViewLoadError && window.onWebViewLoadError('$msg')",
+                                    null
+                                )
+                            }
+                        }
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    if (!isActivityDestroyed && ::webView.isInitialized) {
+                        mainHandler.post {
+                            if (!isActivityDestroyed) {
+                                recreate()
+                            }
+                        }
+                    }
+                    return true
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -100,8 +175,10 @@ class MainActivity : ComponentActivity() {
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
-            val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            val systemBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            val bottomPadding = maxOf(systemBars.bottom, imeInsets.bottom)
+            view.setPadding(systemBars.left, systemBars.top, systemBars.right, bottomPadding)
             WindowInsetsCompat.CONSUMED
         }
 
@@ -109,10 +186,14 @@ class MainActivity : ComponentActivity() {
 
         // Delegate hardware back button to the HTML SPA first (modals / sub-screens -> Home -> exit)
         onBackPressedDispatcher.addCallback(this) {
+            if (!::webView.isInitialized || isActivityDestroyed) {
+                finish()
+                return@addCallback
+            }
             webView.evaluateJavascript(
                 "(function(){ return typeof window.handleNativeBack === 'function' ? window.handleNativeBack() : false; })()"
             ) { result ->
-                if (result != "true") {
+                if (result != "true" && !isActivityDestroyed) {
                     if (webView.canGoBack()) {
                         webView.goBack()
                     } else {
@@ -127,13 +208,17 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (::webView.isInitialized) {
             webView.onResume()
-            webView.evaluateJavascript("window.onNetworkStateChanged && window.onNetworkStateChanged()", null)
+            notifyJsNetworkChanged()
         }
     }
 
     override fun onPause() {
         if (::webView.isInitialized) {
             webView.onPause()
+        }
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Exception) {
         }
         super.onPause()
     }
@@ -143,6 +228,8 @@ class MainActivity : ComponentActivity() {
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onDestroy() {
+        isActivityDestroyed = true
+        mainHandler.removeCallbacks(pendingNetworkNotifyRunnable)
         wifiNetworkCallback?.let {
             try {
                 connectivityManager.unregisterNetworkCallback(it)
@@ -252,10 +339,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun notifyJsNetworkChanged() {
-        if (!::webView.isInitialized) return
-        webView.post {
-            webView.evaluateJavascript("window.onNetworkStateChanged && window.onNetworkStateChanged()", null)
-        }
+        if (isActivityDestroyed || !::webView.isInitialized) return
+        mainHandler.removeCallbacks(pendingNetworkNotifyRunnable)
+        mainHandler.postDelayed(pendingNetworkNotifyRunnable, 350L)
     }
 
     private fun checkAndRequestPermissions() {

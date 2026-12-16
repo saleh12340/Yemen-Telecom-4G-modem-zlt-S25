@@ -15,9 +15,19 @@ class SecurityManager {
       .replace(/'/g, '&#39;');
   }
 
+  normalizeLatinDigits(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+      .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06F0))
+      .replace(/\u066B/g, '.')
+      .replace(/\u066C/g, '');
+  }
+
   isValidPrivateIp(ip) {
     if (!ip || typeof ip !== 'string') return false;
-    const match = ip.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    const normalized = this.normalizeLatinDigits(ip).trim();
+    const match = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (!match) return false;
     const octets = match.slice(1).map(Number);
     if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return false;
