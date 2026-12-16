@@ -1,3 +1,10 @@
 <resources>
     <string name="app_name">ZLT S25 Router Manager</string>
+    <string name="btn_back">رجوع</string>
+    <string name="btn_reload">إعادة تحميل</string>
+    <string name="btn_browser">المتصفح</string>
+    <string name="btn_lang_arabic">عربي مترجم</string>
+    <string name="btn_lang_english">الأصل EN</string>
+    <string name="btn_retry">إعادة المحاولة</string>
+    <string name="error_title">تعذر الاتصال بالراوتر</string>
 </resources>

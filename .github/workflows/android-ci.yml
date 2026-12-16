@@ -32,7 +32,7 @@ jobs:
             node --check "$f"
             echo "Validated: $f"
           done
-          node --test tests/router-client.test.js
+          node --test tests/router-translator.test.js
 
       - name: Provision CI debug keystore
         run: |
