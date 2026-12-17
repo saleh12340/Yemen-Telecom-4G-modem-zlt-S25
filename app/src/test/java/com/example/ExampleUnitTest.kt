@@ -2,6 +2,8 @@ package com.example
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -44,6 +46,91 @@ class ExampleUnitTest {
       "https://192.168.1.1/",
       RouterNetworkHelper.buildAlternateSchemeUrl("http://192.168.1.1/")
     )
+  }
+
+  @Test
+  fun telemetryParser_parsesSpeedUsageDevicesAndComputesPerDeviceDeltaSpeed() {
+    val jsonPoll1 = """
+      {
+        "network_type": "LTE",
+        "lte_band": "28",
+        "signalbar": "4",
+        "wan_active_ip": "10.55.12.9",
+        "realtime_rx_thrpt": "524288",
+        "realtime_tx_thrpt": "131072",
+        "realtime_rx_bytes": "10485760",
+        "realtime_tx_bytes": "2097152",
+        "realtime_time": "3661",
+        "monthly_rx_bytes": "1073741824",
+        "monthly_tx_bytes": "268435456",
+        "total_rx_bytes": "5368709120",
+        "total_tx_bytes": "1073741824",
+        "station_list": [
+          {
+            "hostname": "Galaxy-S24",
+            "ip_addr": "192.168.0.105",
+            "mac_addr": "aa:bb:cc:11:22:33",
+            "connect_type": "2.4G",
+            "rx_bytes": "1000000",
+            "tx_bytes": "200000",
+            "link_rate": "144"
+          }
+        ],
+        "lan_station_list": [
+          {
+            "hostname": "Office-PC",
+            "ip_addr": "192.168.0.120",
+            "mac_addr": "dd:ee:ff:44:55:66"
+          }
+        ]
+      }
+    """.trimIndent()
+
+    val snap1 = RouterTelemetryParser.parsePayload(
+      rawJson = jsonPoll1,
+      routerUrl = "http://192.168.0.1/",
+      nowMs = 10_000L
+    )
+
+    assertTrue(snap1.sourceAvailable)
+    assertEquals(524288L, snap1.speed.downloadBytesPerSec)
+    assertEquals(131072L, snap1.speed.uploadBytesPerSec)
+    assertEquals("Band 28", snap1.speed.band)
+    assertEquals(10485760L + 2097152L, snap1.usage.sessionTotalBytes)
+    assertEquals(2, snap1.devices.size)
+
+    val phone1 = snap1.devices.first { it.name == "Galaxy-S24" }
+    assertEquals("AA:BB:CC:11:22:33", phone1.macAddress)
+    assertEquals(1_200_000L, phone1.totalBytes)
+    assertEquals(144, phone1.linkRateMbps)
+
+    val pc1 = snap1.devices.first { it.name == "Office-PC" }
+    assertNull(pc1.totalBytes)
+    assertNull(pc1.downloadBps)
+
+    // Second poll 2 seconds later with +400,000 rx_bytes and +100,000 tx_bytes
+    val jsonPoll2 = jsonPoll1
+      .replace("\"rx_bytes\": \"1000000\"", "\"rx_bytes\": \"1400000\"")
+      .replace("\"tx_bytes\": \"200000\"", "\"tx_bytes\": \"300000\"")
+
+    val snap2 = RouterTelemetryParser.parsePayload(
+      rawJson = jsonPoll2,
+      routerUrl = "http://192.168.0.1/",
+      previousSnapshot = snap1,
+      nowMs = 12_000L
+    )
+
+    val phone2 = snap2.devices.first { it.name == "Galaxy-S24" }
+    assertNotNull(phone2.downloadBps)
+    assertEquals(200_000L, phone2.downloadBps)
+    assertEquals(50_000L, phone2.uploadBps)
+  }
+
+  @Test
+  fun telemetryFormatter_usesWesternDigitsAndUnits() {
+    assertEquals("1.00 MB", TelemetryFormatter.formatBytes(1024L * 1024L))
+    assertEquals("4.00 Mbps", TelemetryFormatter.formatSpeedBytesPerSec(500_000L))
+    assertEquals("01:01:01", TelemetryFormatter.formatDuration(3661L))
   }
 
   @Test
