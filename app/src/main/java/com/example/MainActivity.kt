@@ -1,8 +1,10 @@
 package com.example
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -13,9 +15,12 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -43,6 +48,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.nio.charset.StandardCharsets
@@ -53,14 +60,16 @@ class MainActivity : ComponentActivity() {
 
     private enum class AppTab {
         ROUTER_PANEL,
-        CONNECTED_DEVICES,
+        SMART_ADVISOR,
         CONNECTION_SPEED,
+        CONNECTED_DEVICES,
         DATA_USAGE,
         PER_DEVICE_TRAFFIC
     }
 
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var preferences: RouterPreferences
+    private lateinit var advisorStore: AdvisorLocalStore
     private lateinit var webView: WebView
     private lateinit var routerStage: FrameLayout
     private lateinit var telemetryPanel: RouterTelemetryTabPanel
@@ -80,6 +89,7 @@ class MainActivity : ComponentActivity() {
     private val tabViews = linkedMapOf<AppTab, LinearLayout>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val telemetryExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val speedEngine = SpeedMeasurementEngine()
 
     private var amiriTypeface: Typeface? = null
     private var translatorScript: String = ""
@@ -98,12 +108,56 @@ class MainActivity : ComponentActivity() {
     private val attemptedSchemes = mutableSetOf<String>()
 
     private var latestSnapshot = RouterTelemetrySnapshot()
-    private val speedHistory = ArrayDeque<SpeedSample>(32)
+    private var advisorState = AdvisorState()
+    private var latestAdvisorOutput = AdvisorOutput(
+        activeRecommendations = emptyList(),
+        historyRecommendations = emptyList(),
+        newUnrecognizedDeviceIds = emptySet(),
+        remainingQuotaBytes = null,
+        dailyUsedBytes = null,
+        averageDailyBytes = null,
+        estimatedDaysRemaining = null,
+        forecastConfidence = ConfidenceLevel.LOW,
+        forecastMessage = "لا تتوفر قراءات زمنية كافية بعد.",
+        updatedState = AdvisorState()
+    )
+
+    private val recentDisconnectTimestampsMs = ArrayDeque<Long>(16)
+    private val recentGatewayLatenciesMs = ArrayDeque<Long>(20)
+    private var wasReachablePreviously = false
+    private var lastProcessedTelemetryMonoMs = -1L
 
     @Volatile
     private var currentWifiNetwork: Network? = null
     private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var wifiRequestCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted && preferences.speedNotificationEnabled) {
+            startSpeedNotificationService()
+        } else if (!granted) {
+            refreshTelemetryPanelUi()
+        }
+    }
+
+    private val busListener = object : RouterTelemetryBus.Listener {
+        override fun onTelemetryUpdated(
+            snapshot: RouterTelemetrySnapshot,
+            history: List<SpeedSample>,
+            serviceState: MonitorServiceState
+        ) {
+            mainHandler.post {
+                if (isActivityDestroyed) return@post
+                if (snapshot.monotonicMs > lastProcessedTelemetryMonoMs) {
+                    applyNewTelemetrySnapshot(snapshot, publishToBus = false)
+                } else {
+                    refreshTelemetryPanelUi()
+                }
+            }
+        }
+    }
 
     private val pendingReconnectRunnable = Runnable {
         if (!isActivityDestroyed && isPageInErrorState) {
@@ -120,9 +174,11 @@ class MainActivity : ComponentActivity() {
     private val telemetryPollingRunnable = object : Runnable {
         override fun run() {
             if (isActivityDestroyed) return
-            if (isLivePollingEnabled && activeTab != AppTab.ROUTER_PANEL) {
+            if (isLivePollingEnabled && activeTab != AppTab.ROUTER_PANEL &&
+                RouterTelemetryBus.serviceState != MonitorServiceState.RUNNING
+            ) {
                 refreshTelemetryNow()
-                mainHandler.postDelayed(this, TELEMETRY_POLL_INTERVAL_MS)
+                mainHandler.postDelayed(this, preferences.monitorIntervalMs)
             }
         }
     }
@@ -141,7 +197,10 @@ class MainActivity : ComponentActivity() {
 
         connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         preferences = RouterPreferences(this)
+        advisorStore = AdvisorLocalStore(this)
+        advisorState = advisorStore.loadState()
         isArabicEnabled = preferences.arabicTranslationEnabled
+        currentRouterUrl = preferences.lastResolvedRouterUrl
         amiriTypeface = loadAmiriTypeface()
         translatorScript = loadTranslatorScript()
 
@@ -167,7 +226,6 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(COLOR_WHITE)
         }
 
-        // Router WebView + Overlays Stage (Tab 0)
         routerStage = FrameLayout(this).apply { setBackgroundColor(COLOR_WHITE) }
         webView = createConfiguredWebView()
         val loadRefs = RouterOverlays.createLoadingOverlay(this, amiriTypeface, currentRouterUrl)
@@ -184,6 +242,7 @@ class MainActivity : ComponentActivity() {
             onSwitchScheme = {
                 val altUrl = RouterNetworkHelper.buildAlternateSchemeUrl(currentRouterUrl, activeGatewayIp)
                 currentRouterUrl = altUrl
+                preferences.lastResolvedRouterUrl = altUrl
                 hideRouterConnectionError()
                 showInitialLoading(altUrl)
                 webView.loadUrl(altUrl)
@@ -198,17 +257,57 @@ class MainActivity : ComponentActivity() {
         routerStage.addView(loadingOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         routerStage.addView(errorOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Telemetry Tabs Panel (Tabs 1..4)
         telemetryPanel = RouterTelemetryTabPanel(
             context = this,
             amiri = amiriTypeface,
             onRequestRefresh = { refreshTelemetryNow() },
             onToggleLivePolling = {
                 isLivePollingEnabled = !isLivePollingEnabled
-                telemetryPanel.updateData(latestSnapshot, speedHistory.toList(), isLivePollingEnabled)
+                refreshTelemetryPanelUi()
                 rescheduleTelemetryPolling()
             },
-            onGoToRouterTab = { selectTab(AppTab.ROUTER_PANEL) }
+            onGoToRouterTab = { selectTab(AppTab.ROUTER_PANEL) },
+            onToggleNotificationService = { handleToggleNotificationService() },
+            onTogglePauseService = { handleTogglePauseService() },
+            onChangeMonitorIntervalMs = { newMs ->
+                preferences.monitorIntervalMs = newMs
+                if (RouterTelemetryBus.serviceState != MonitorServiceState.STOPPED) {
+                    SpeedMonitorService.startService(this, SpeedMonitorService.ACTION_REFRESH_INTERVAL)
+                }
+                rescheduleTelemetryPolling()
+                refreshTelemetryPanelUi()
+            },
+            onDismissRecommendation = { dedupKey ->
+                advisorState = advisorStore.dismissRecommendation(dedupKey)
+                runSmartAdvisor(latestSnapshot, bypassCooldown = false)
+            },
+            onRestoreDismissed = {
+                advisorState = advisorStore.clearDismissed()
+                runSmartAdvisor(latestSnapshot, bypassCooldown = true)
+            },
+            onReanalyzeAdvisor = {
+                runSmartAdvisor(latestSnapshot, bypassCooldown = true)
+                refreshTelemetryNow()
+            },
+            onNavigateToTargetTab = { target ->
+                val mapped = when (target) {
+                    AdvisorTargetTab.ROUTER_PANEL -> AppTab.ROUTER_PANEL
+                    AdvisorTargetTab.SPEED -> AppTab.CONNECTION_SPEED
+                    AdvisorTargetTab.DEVICES -> AppTab.CONNECTED_DEVICES
+                    AdvisorTargetTab.USAGE -> AppTab.DATA_USAGE
+                    AdvisorTargetTab.PER_DEVICE_TRAFFIC -> AppTab.PER_DEVICE_TRAFFIC
+                    AdvisorTargetTab.ADVISOR -> AppTab.SMART_ADVISOR
+                }
+                selectTab(mapped)
+            },
+            onUpdateMonthlyAlertPercent = { pct ->
+                preferences.monthlyAlertPercent = pct
+                runSmartAdvisor(latestSnapshot, bypassCooldown = true)
+            },
+            onUpdateDailyAlertMb = { mb ->
+                preferences.dailyAlertMb = mb
+                runSmartAdvisor(latestSnapshot, bypassCooldown = true)
+            }
         )
 
         mainContentFrame.addView(routerStage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -243,11 +342,97 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        selectTab(AppTab.ROUTER_PANEL)
+        RouterTelemetryBus.addListener(busListener)
+        latestSnapshot = RouterTelemetryBus.latestSnapshot
+        runSmartAdvisor(latestSnapshot, bypassCooldown = false)
+
         registerWifiNetworkCallbacks()
-        bindActiveWifiToProcess()
         updateGatewayFromNetwork()
+
+        val initialTab = resolveTabFromIntent(intent) ?: AppTab.ROUTER_PANEL
+        selectTab(initialTab)
         startRouterLoad(resetSchemes = true)
+        maybeStartSpeedServiceOnLaunch()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        resolveTabFromIntent(intent)?.let { selectTab(it) }
+    }
+
+    private fun resolveTabFromIntent(intent: Intent?): AppTab? {
+        return when (intent?.getStringExtra(SpeedMonitorService.EXTRA_OPEN_TAB)) {
+            SpeedMonitorService.TAB_KEY_SPEED -> AppTab.CONNECTION_SPEED
+            SpeedMonitorService.TAB_KEY_ADVISOR -> AppTab.SMART_ADVISOR
+            else -> null
+        }
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun maybeStartSpeedServiceOnLaunch() {
+        if (!preferences.speedNotificationEnabled) return
+        if (hasNotificationPermission()) {
+            startSpeedNotificationService()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun startSpeedNotificationService() {
+        preferences.lastResolvedRouterUrl = currentRouterUrl
+        SpeedMonitorService.startService(this, SpeedMonitorService.ACTION_START)
+    }
+
+    private fun handleToggleNotificationService() {
+        val currentlyRunning = preferences.speedNotificationEnabled &&
+            RouterTelemetryBus.serviceState != MonitorServiceState.STOPPED
+
+        if (currentlyRunning) {
+            preferences.speedNotificationEnabled = false
+            SpeedMonitorService.startService(this, SpeedMonitorService.ACTION_STOP)
+            rescheduleTelemetryPolling()
+            refreshTelemetryPanelUi()
+            return
+        }
+
+        preferences.speedNotificationEnabled = true
+        if (hasNotificationPermission()) {
+            startSpeedNotificationService()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) ||
+                RouterTelemetryBus.serviceState == MonitorServiceState.STOPPED
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                openAppNotificationSettings()
+            }
+        }
+        refreshTelemetryPanelUi()
+    }
+
+    private fun handleTogglePauseService() {
+        val action = if (RouterTelemetryBus.serviceState == MonitorServiceState.PAUSED) {
+            SpeedMonitorService.ACTION_RESUME
+        } else {
+            SpeedMonitorService.ACTION_PAUSE
+        }
+        SpeedMonitorService.startService(this, action)
+        refreshTelemetryPanelUi()
+    }
+
+    private fun openAppNotificationSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildTopControlBar(): LinearLayout {
@@ -411,8 +596,9 @@ class MainActivity : ComponentActivity() {
 
         val specs = listOf(
             AppTab.ROUTER_PANEL to getString(R.string.tab_router),
-            AppTab.CONNECTED_DEVICES to getString(R.string.tab_devices),
+            AppTab.SMART_ADVISOR to getString(R.string.tab_advisor),
             AppTab.CONNECTION_SPEED to getString(R.string.tab_speed),
+            AppTab.CONNECTED_DEVICES to getString(R.string.tab_devices),
             AppTab.DATA_USAGE to getString(R.string.tab_usage),
             AppTab.PER_DEVICE_TRAFFIC to getString(R.string.tab_per_device)
         )
@@ -475,23 +661,49 @@ class MainActivity : ComponentActivity() {
         } else {
             routerStage.visibility = View.GONE
             val kind = when (tab) {
+                AppTab.SMART_ADVISOR -> RouterTelemetryTabPanel.TabKind.ADVISOR
                 AppTab.CONNECTED_DEVICES -> RouterTelemetryTabPanel.TabKind.DEVICES
                 AppTab.CONNECTION_SPEED -> RouterTelemetryTabPanel.TabKind.SPEED
                 AppTab.DATA_USAGE -> RouterTelemetryTabPanel.TabKind.USAGE
                 AppTab.PER_DEVICE_TRAFFIC -> RouterTelemetryTabPanel.TabKind.PER_DEVICE_TRAFFIC
                 AppTab.ROUTER_PANEL -> RouterTelemetryTabPanel.TabKind.DEVICES
             }
-            telemetryPanel.showTab(kind, latestSnapshot, speedHistory.toList(), isLivePollingEnabled)
+            telemetryPanel.showTab(kind, buildUiState())
             refreshTelemetryNow()
         }
         rescheduleTelemetryPolling()
         updateNavigationUi()
     }
 
+    private fun buildUiState(): TelemetryUiState {
+        return TelemetryUiState(
+            snapshot = latestSnapshot,
+            speedHistory = RouterTelemetryBus.getSpeedHistorySnapshot(),
+            advisorOutput = latestAdvisorOutput,
+            livePolling = isLivePollingEnabled,
+            serviceState = RouterTelemetryBus.serviceState,
+            notificationEnabled = preferences.speedNotificationEnabled,
+            notificationPermissionGranted = hasNotificationPermission(),
+            monitorIntervalMs = preferences.monitorIntervalMs,
+            monthlyAlertPercent = preferences.monthlyAlertPercent,
+            dailyAlertMb = preferences.dailyAlertMb
+        )
+    }
+
+    private fun refreshTelemetryPanelUi() {
+        if (::telemetryPanel.isInitialized) {
+            telemetryPanel.updateData(buildUiState())
+        }
+    }
+
     private fun rescheduleTelemetryPolling() {
         mainHandler.removeCallbacks(telemetryPollingRunnable)
-        if (!isActivityDestroyed && isLivePollingEnabled && activeTab != AppTab.ROUTER_PANEL) {
-            mainHandler.postDelayed(telemetryPollingRunnable, TELEMETRY_POLL_INTERVAL_MS)
+        if (!isActivityDestroyed &&
+            isLivePollingEnabled &&
+            activeTab != AppTab.ROUTER_PANEL &&
+            RouterTelemetryBus.serviceState != MonitorServiceState.RUNNING
+        ) {
+            mainHandler.postDelayed(telemetryPollingRunnable, preferences.monitorIntervalMs)
         }
     }
 
@@ -500,7 +712,7 @@ class MainActivity : ComponentActivity() {
         isTelemetryFetchInFlight = true
         mainHandler.removeCallbacks(telemetryFetchTimeoutRunnable)
         mainHandler.postDelayed(telemetryFetchTimeoutRunnable, 6500L)
-        bindActiveWifiToProcess()
+        updateGatewayFromNetwork()
 
         val canUseWebViewBridge = ::webView.isInitialized &&
             isRouterConnected &&
@@ -527,41 +739,84 @@ class MainActivity : ComponentActivity() {
         val urlSnapshot = currentRouterUrl
         val prev = latestSnapshot
         telemetryExecutor.execute {
-            val parsed = RouterTelemetryClient.fetchDirectlyOverWifi(wifiNet, urlSnapshot, prev)
+            val parsed = RouterTelemetryClient.fetchDirectlyOverWifi(
+                wifiNetwork = wifiNet,
+                routerUrl = urlSnapshot,
+                previousSnapshot = prev,
+                speedEngine = speedEngine
+            )
             mainHandler.post {
                 mainHandler.removeCallbacks(telemetryFetchTimeoutRunnable)
                 isTelemetryFetchInFlight = false
                 if (!isActivityDestroyed) {
-                    applyNewTelemetrySnapshot(parsed)
+                    applyNewTelemetrySnapshot(parsed, publishToBus = true)
                 }
             }
         }
     }
 
-    private fun applyNewTelemetrySnapshot(snapshot: RouterTelemetrySnapshot) {
-        latestSnapshot = snapshot
+    private fun applyNewTelemetrySnapshot(
+        snapshot: RouterTelemetrySnapshot,
+        publishToBus: Boolean
+    ) {
+        val nowWall = System.currentTimeMillis()
+        lastProcessedTelemetryMonoMs = snapshot.monotonicMs
+
+        // Track stability transitions without inflating disconnects on login prompts
         if (snapshot.sourceAvailable) {
             isRouterConnected = true
-            speedHistory.addLast(
-                SpeedSample(
-                    timestampMs = snapshot.fetchedAtMs,
-                    downloadBytesPerSec = snapshot.speed.downloadBytesPerSec,
-                    uploadBytesPerSec = snapshot.speed.uploadBytesPerSec
-                )
-            )
-            while (speedHistory.size > 30) {
-                speedHistory.removeFirst()
+            wasReachablePreviously = true
+            if (snapshot.speed.gatewayLatencyMs >= 0L) {
+                recentGatewayLatenciesMs.addLast(snapshot.speed.gatewayLatencyMs)
+                while (recentGatewayLatenciesMs.size > 20) recentGatewayLatenciesMs.removeFirst()
             }
+        } else if (wasReachablePreviously && (!snapshot.wifiConnected || !snapshot.requiresLogin)) {
+            wasReachablePreviously = false
+            recentDisconnectTimestampsMs.addLast(nowWall)
         }
+
+        val cutoff15m = nowWall - 15L * 60L * 1000L
+        while (recentDisconnectTimestampsMs.isNotEmpty() && recentDisconnectTimestampsMs.first() < cutoff15m) {
+            recentDisconnectTimestampsMs.removeFirst()
+        }
+
+        latestSnapshot = snapshot
+        if (publishToBus) {
+            RouterTelemetryBus.publishSnapshot(snapshot)
+        }
+
+        runSmartAdvisor(snapshot, bypassCooldown = false)
         updateStatusStrip()
-        if (::telemetryPanel.isInitialized) {
-            telemetryPanel.updateData(latestSnapshot, speedHistory.toList(), isLivePollingEnabled)
-        }
+    }
+
+    private fun runSmartAdvisor(snapshot: RouterTelemetrySnapshot, bypassCooldown: Boolean) {
+        val stability = StabilityMetrics(
+            disconnectCountRecent = recentDisconnectTimestampsMs.size,
+            recentLatenciesMs = recentGatewayLatenciesMs.toList(),
+            lastDisconnectMs = recentDisconnectTimestampsMs.lastOrNull() ?: 0L
+        )
+        val config = AdvisorConfig(
+            monthlyAlertPercent = preferences.monthlyAlertPercent,
+            dailyAlertMb = preferences.dailyAlertMb
+        )
+        val output = SmartAdvisorEngine.analyze(
+            snapshot = snapshot,
+            speedHistory = RouterTelemetryBus.getSpeedHistorySnapshot(),
+            stability = stability,
+            state = advisorState,
+            config = config,
+            nowMs = System.currentTimeMillis(),
+            bypassCooldown = bypassCooldown
+        )
+        advisorState = output.updatedState
+        latestAdvisorOutput = output
+        advisorStore.saveState(advisorState)
+        refreshTelemetryPanelUi()
     }
 
     private inner class TelemetryBridge {
         @JavascriptInterface
-        fun onTelemetryJson(rawJson: String?) {
+        fun onTelemetryJson(rawJson: String?, gatewayLatencyMs: Long) {
             val text = rawJson?.trim().orEmpty()
             mainHandler.post {
                 if (isActivityDestroyed) {
@@ -571,16 +826,36 @@ class MainActivity : ComponentActivity() {
                 if (text.startsWith("{")) {
                     mainHandler.removeCallbacks(telemetryFetchTimeoutRunnable)
                     isTelemetryFetchInFlight = false
+                    val wifiPresent = RouterNetworkHelper.findActiveWifiNetwork(connectivityManager, currentWifiNetwork) != null
                     val parsed = RouterTelemetryParser.parsePayload(
                         rawJson = text,
                         routerUrl = currentRouterUrl,
-                        previousSnapshot = latestSnapshot
+                        previousSnapshot = latestSnapshot,
+                        speedEngine = speedEngine,
+                        nowMs = System.currentTimeMillis(),
+                        monotonicMs = SystemClock.elapsedRealtime(),
+                        gatewayLatencyMs = gatewayLatencyMs,
+                        wifiConnected = wifiPresent
                     )
-                    applyNewTelemetrySnapshot(parsed)
+                    applyNewTelemetrySnapshot(parsed, publishToBus = true)
                 } else {
                     fetchTelemetryDirectlyOverWifi()
                 }
             }
+        }
+    }
+
+    private inner class WifiPostBridge {
+        @JavascriptInterface
+        fun postOverWifi(targetUrl: String?, body: String?, contentType: String?): String {
+            val url = targetUrl?.trim().orEmpty()
+            val wifiNet = RouterNetworkHelper.findActiveWifiNetwork(connectivityManager, currentWifiNetwork)
+            return RouterWifiHttpProxy.executeLocalAjaxPost(
+                wifiNetwork = wifiNet,
+                targetUrl = url,
+                body = body.orEmpty(),
+                contentType = contentType.orEmpty()
+            )
         }
     }
 
@@ -646,6 +921,7 @@ class MainActivity : ComponentActivity() {
             }
 
             addJavascriptInterface(TelemetryBridge(), "ZltTelemetryBridge")
+            addJavascriptInterface(WifiPostBridge(), "ZltWifiPostBridge")
 
             val currentWebView = this
             try {
@@ -673,9 +949,10 @@ class MainActivity : ComponentActivity() {
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                    val uri = request?.url
-                    if (uri != null &&
-                        RouterNetworkHelper.isPrivateLanIp(uri.host) &&
+                    val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                    val urlStr = uri.toString()
+
+                    if (RouterNetworkHelper.isPrivateLanIp(uri.host) &&
                         uri.encodedPath == "/__zlt_manager__/amiri.ttf"
                     ) {
                         return try {
@@ -691,6 +968,18 @@ class MainActivity : ComponentActivity() {
                             null
                         }
                     }
+
+                    // Route local router GET/HEAD requests over explicit Wi-Fi Network without binding process
+                    if (RouterNetworkHelper.isLocalRouterUrl(urlStr)) {
+                        val method = request.method?.uppercase() ?: "GET"
+                        if (method == "GET" || method == "HEAD") {
+                            val wifiNet = RouterNetworkHelper.findActiveWifiNetwork(connectivityManager, currentWifiNetwork)
+                            if (wifiNet != null) {
+                                RouterWifiHttpProxy.executeWebViewGet(wifiNet, request)?.let { return it }
+                            }
+                        }
+                    }
+
                     return super.shouldInterceptRequest(view, request)
                 }
 
@@ -698,6 +987,7 @@ class MainActivity : ComponentActivity() {
                     val url = request?.url?.toString() ?: return false
                     if (RouterNetworkHelper.isLocalRouterUrl(url) || url == "about:blank") {
                         currentRouterUrl = url
+                        preferences.lastResolvedRouterUrl = url
                         return false
                     }
                     openInExternalBrowser(url)
@@ -708,6 +998,7 @@ class MainActivity : ComponentActivity() {
                     super.onPageStarted(view, url, favicon)
                     if (!url.isNullOrBlank() && RouterNetworkHelper.isLocalRouterUrl(url)) {
                         currentRouterUrl = url
+                        preferences.lastResolvedRouterUrl = url
                         RouterNetworkHelper.extractScheme(url).takeIf { it.isNotEmpty() }?.let {
                             attemptedSchemes.add(it)
                         }
@@ -720,6 +1011,8 @@ class MainActivity : ComponentActivity() {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     if (!isActivityDestroyed && !url.isNullOrBlank() && RouterNetworkHelper.isLocalRouterUrl(url)) {
                         currentRouterUrl = url
+                        preferences.lastResolvedRouterUrl = url
+                        injectWifiAjaxHook()
                         scheduleTranslationSweeps()
                         updateNavigationUi()
                     }
@@ -748,6 +1041,7 @@ class MainActivity : ComponentActivity() {
                         attemptedSchemes.add(altScheme)
                         val altUrl = RouterNetworkHelper.buildAlternateSchemeUrl(failingUrl, activeGatewayIp)
                         currentRouterUrl = altUrl
+                        preferences.lastResolvedRouterUrl = altUrl
                         mainHandler.post {
                             if (!isActivityDestroyed && ::webView.isInitialized) {
                                 updateStatusStrip()
@@ -767,8 +1061,10 @@ class MainActivity : ComponentActivity() {
                     hideInitialLoading()
                     if (!url.isNullOrBlank() && RouterNetworkHelper.isLocalRouterUrl(url)) {
                         currentRouterUrl = url
+                        preferences.lastResolvedRouterUrl = url
                         isRouterConnected = true
                         hideRouterConnectionError()
+                        injectWifiAjaxHook()
                     }
                     try {
                         CookieManager.getInstance().flush()
@@ -787,6 +1083,16 @@ class MainActivity : ComponentActivity() {
                     }
                     return true
                 }
+            }
+        }
+    }
+
+    private fun injectWifiAjaxHook() {
+        if (isActivityDestroyed || !::webView.isInitialized) return
+        val hookJs = RouterWifiHttpProxy.buildAjaxPostHookJs()
+        webView.post {
+            if (!isActivityDestroyed && ::webView.isInitialized) {
+                webView.evaluateJavascript(hookJs, null)
             }
         }
     }
@@ -817,6 +1123,7 @@ class MainActivity : ComponentActivity() {
             CookieManager.getInstance().flush()
         } catch (_: Exception) {
         }
+        speedEngine.resetBaseline()
         if (::webView.isInitialized) {
             webView.clearCache(true)
             webView.clearHistory()
@@ -829,9 +1136,10 @@ class MainActivity : ComponentActivity() {
         if (resetSchemes) attemptedSchemes.clear()
         isRouterConnected = false
         hideRouterConnectionError()
-        bindActiveWifiToProcess()
+        updateGatewayFromNetwork()
 
-        if (currentWifiNetwork == null && !hasAnyNetworkTransport()) {
+        val wifiNet = RouterNetworkHelper.findActiveWifiNetwork(connectivityManager, currentWifiNetwork)
+        if (wifiNet == null && !hasAnyNetworkTransport()) {
             hideInitialLoading()
             showRouterConnectionError("لا يوجد اتصال بشبكة Wi-Fi")
             return
@@ -845,6 +1153,7 @@ class MainActivity : ComponentActivity() {
         }
         val targetUrl = RouterNetworkHelper.buildRouterUrl(scheme, activeGatewayIp, "/")
         currentRouterUrl = targetUrl
+        preferences.lastResolvedRouterUrl = targetUrl
         attemptedSchemes.add(scheme)
         showInitialLoading(targetUrl)
         updateStatusStrip()
@@ -917,7 +1226,8 @@ class MainActivity : ComponentActivity() {
                 statusPillView.text = "● جاري الاتصال • $activeGatewayIp ($schemeLabel)"
             }
         }
-        val dualActive = currentWifiNetwork != null && RouterNetworkHelper.hasMobileDataNetwork(connectivityManager)
+        val wifiPresent = RouterNetworkHelper.findActiveWifiNetwork(connectivityManager, currentWifiNetwork) != null
+        val dualActive = wifiPresent && RouterNetworkHelper.hasMobileDataNetwork(connectivityManager)
         dualNetBadgeView.visibility = if (dualActive) View.VISIBLE else View.GONE
     }
 
@@ -972,15 +1282,6 @@ class MainActivity : ComponentActivity() {
         updateStatusStrip()
     }
 
-    private fun bindActiveWifiToProcess() {
-        val wifiNet = RouterNetworkHelper.findActiveWifiNetwork(connectivityManager, currentWifiNetwork)
-        currentWifiNetwork = wifiNet
-        try {
-            connectivityManager.bindProcessToNetwork(wifiNet)
-        } catch (_: Exception) {
-        }
-    }
-
     private fun hasAnyNetworkTransport(): Boolean {
         return try {
             val active = connectivityManager.activeNetwork ?: return false
@@ -1005,7 +1306,6 @@ class MainActivity : ComponentActivity() {
                 currentWifiNetwork = network
                 mainHandler.post {
                     if (isActivityDestroyed) return@post
-                    bindActiveWifiToProcess()
                     updateGatewayFromNetwork()
                     if (isPageInErrorState) {
                         mainHandler.removeCallbacks(pendingReconnectRunnable)
@@ -1015,13 +1315,12 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onLost(network: Network) {
-                if (currentWifiNetwork == network) currentWifiNetwork = null
+                if (currentWifiNetwork == network) {
+                    currentWifiNetwork = null
+                    speedEngine.resetBaseline()
+                }
                 mainHandler.post {
                     if (!isActivityDestroyed) {
-                        try {
-                            connectivityManager.bindProcessToNetwork(null)
-                        } catch (_: Exception) {
-                        }
                         updateStatusStrip()
                     }
                 }
@@ -1065,9 +1364,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (::webView.isInitialized) webView.onResume()
-        bindActiveWifiToProcess()
         updateGatewayFromNetwork()
         rescheduleTelemetryPolling()
+        refreshTelemetryPanelUi()
     }
 
     override fun onPause() {
@@ -1077,15 +1376,12 @@ class MainActivity : ComponentActivity() {
             CookieManager.getInstance().flush()
         } catch (_: Exception) {
         }
-        try {
-            connectivityManager.bindProcessToNetwork(null)
-        } catch (_: Exception) {
-        }
         super.onPause()
     }
 
     override fun onDestroy() {
         isActivityDestroyed = true
+        RouterTelemetryBus.removeListener(busListener)
         mainHandler.removeCallbacks(pendingReconnectRunnable)
         mainHandler.removeCallbacks(delayedTranslateSweepRunnable)
         mainHandler.removeCallbacks(telemetryPollingRunnable)
@@ -1097,13 +1393,11 @@ class MainActivity : ComponentActivity() {
         wifiRequestCallback?.let {
             try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
         }
-        try { connectivityManager.bindProcessToNetwork(null) } catch (_: Exception) {}
         if (::webView.isInitialized) webView.destroy()
         super.onDestroy()
     }
 
     companion object {
-        private const val TELEMETRY_POLL_INTERVAL_MS = 2500L
         private val COLOR_WHITE = Color.parseColor("#FFFFFF")
         private val COLOR_STRIP_BG = Color.parseColor("#F8FAFC")
         private val COLOR_PRIMARY = Color.parseColor("#0052CC")

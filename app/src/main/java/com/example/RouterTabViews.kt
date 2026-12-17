@@ -11,7 +11,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.example.RouterTabUiHelpers.COLOR_BG
-import com.example.RouterTabUiHelpers.COLOR_BORDER
+import com.example.RouterTabUiHelpers.COLOR_CHIP
 import com.example.RouterTabUiHelpers.COLOR_DARK
 import com.example.RouterTabUiHelpers.COLOR_DIVIDER
 import com.example.RouterTabUiHelpers.COLOR_MUTED
@@ -21,7 +21,6 @@ import com.example.RouterTabUiHelpers.COLOR_SUCCESS
 import com.example.RouterTabUiHelpers.COLOR_SUCCESS_SOFT
 import com.example.RouterTabUiHelpers.COLOR_WARN
 import com.example.RouterTabUiHelpers.COLOR_WARN_SOFT
-import com.example.RouterTabUiHelpers.COLOR_WHITE
 import com.example.RouterTabUiHelpers.dp
 import com.example.RouterTabUiHelpers.formatTimestamp
 import com.example.RouterTabUiHelpers.makeActionButton
@@ -31,15 +30,49 @@ import com.example.RouterTabUiHelpers.makeCard
 import com.example.RouterTabUiHelpers.makeMetricRow
 import com.example.RouterTabUiHelpers.makeProportionalBar
 
+data class TelemetryUiState(
+    val snapshot: RouterTelemetrySnapshot = RouterTelemetrySnapshot(),
+    val speedHistory: List<SpeedSample> = emptyList(),
+    val advisorOutput: AdvisorOutput = AdvisorOutput(
+        activeRecommendations = emptyList(),
+        historyRecommendations = emptyList(),
+        newUnrecognizedDeviceIds = emptySet(),
+        remainingQuotaBytes = null,
+        dailyUsedBytes = null,
+        averageDailyBytes = null,
+        estimatedDaysRemaining = null,
+        forecastConfidence = ConfidenceLevel.LOW,
+        forecastMessage = "لا تتوفر قراءات زمنية كافية بعد.",
+        updatedState = AdvisorState()
+    ),
+    val livePolling: Boolean = true,
+    val serviceState: MonitorServiceState = MonitorServiceState.STOPPED,
+    val notificationEnabled: Boolean = true,
+    val notificationPermissionGranted: Boolean = true,
+    val monitorIntervalMs: Long = 2500L,
+    val monthlyAlertPercent: Int = 85,
+    val dailyAlertMb: Long = 3072L
+)
+
 class RouterTelemetryTabPanel(
     private val context: Context,
     private val amiri: Typeface?,
     private val onRequestRefresh: () -> Unit,
     private val onToggleLivePolling: () -> Unit,
-    private val onGoToRouterTab: () -> Unit
+    private val onGoToRouterTab: () -> Unit,
+    private val onToggleNotificationService: () -> Unit,
+    private val onTogglePauseService: () -> Unit,
+    private val onChangeMonitorIntervalMs: (Long) -> Unit,
+    private val onDismissRecommendation: (String) -> Unit,
+    private val onRestoreDismissed: () -> Unit,
+    private val onReanalyzeAdvisor: () -> Unit,
+    private val onNavigateToTargetTab: (AdvisorTargetTab) -> Unit,
+    private val onUpdateMonthlyAlertPercent: (Int) -> Unit,
+    private val onUpdateDailyAlertMb: (Long) -> Unit
 ) {
 
     enum class TabKind {
+        ADVISOR,
         DEVICES,
         SPEED,
         USAGE,
@@ -51,13 +84,12 @@ class RouterTelemetryTabPanel(
 
     private var deviceFilter = DeviceFilter.ALL
     private var perDeviceSort = PerDeviceSort.CONSUMPTION
+    private var showAdvisorHistory = false
 
     val rootScrollView: ScrollView
     private val contentColumn: LinearLayout
     private var currentKind = TabKind.DEVICES
-    private var lastSnapshot = RouterTelemetrySnapshot()
-    private var lastSpeedHistory: List<SpeedSample> = emptyList()
-    private var isLivePollingActive = true
+    private var uiState = TelemetryUiState()
 
     init {
         contentColumn = LinearLayout(context).apply {
@@ -77,28 +109,15 @@ class RouterTelemetryTabPanel(
         }
     }
 
-    fun showTab(
-        kind: TabKind,
-        snapshot: RouterTelemetrySnapshot,
-        speedHistory: List<SpeedSample>,
-        livePolling: Boolean
-    ) {
+    fun showTab(kind: TabKind, state: TelemetryUiState) {
         currentKind = kind
-        lastSnapshot = snapshot
-        lastSpeedHistory = speedHistory
-        isLivePollingActive = livePolling
+        uiState = state
         rootScrollView.visibility = View.VISIBLE
         render()
     }
 
-    fun updateData(
-        snapshot: RouterTelemetrySnapshot,
-        speedHistory: List<SpeedSample>,
-        livePolling: Boolean
-    ) {
-        lastSnapshot = snapshot
-        lastSpeedHistory = speedHistory
-        isLivePollingActive = livePolling
+    fun updateData(state: TelemetryUiState) {
+        uiState = state
         if (rootScrollView.visibility == View.VISIBLE) {
             render()
         }
@@ -111,6 +130,7 @@ class RouterTelemetryTabPanel(
     private fun render() {
         contentColumn.removeAllViews()
         when (currentKind) {
+            TabKind.ADVISOR -> renderAdvisorTab()
             TabKind.DEVICES -> renderDevicesTab()
             TabKind.SPEED -> renderSpeedTab()
             TabKind.USAGE -> renderUsageTab()
@@ -119,6 +139,7 @@ class RouterTelemetryTabPanel(
     }
 
     private fun renderHeaderWithStatusIfNeeded(title: String, subtitle: String) {
+        val snap = uiState.snapshot
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -141,7 +162,9 @@ class RouterTelemetryTabPanel(
 
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         headerRow.addView(
-            makeActionButton(context, "تحديث", amiri, primary = false, onClick = onRequestRefresh),
+            makeActionButton(context, "تحديث", amiri, primary = false, onClick = onRequestRefresh).apply {
+                contentDescription = "تحديث البيانات"
+            },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 48))
         )
         contentColumn.addView(
@@ -151,16 +174,16 @@ class RouterTelemetryTabPanel(
             }
         )
 
-        if (!lastSnapshot.sourceAvailable) {
-            val bannerTitle = if (lastSnapshot.requiresLogin) {
+        if (!snap.sourceAvailable) {
+            val bannerTitle = if (snap.requiresLogin) {
                 "مطلوب تسجيل الدخول للراوتر"
             } else {
                 "في انتظار بيانات الراوتر الحقيقية"
             }
-            val bannerMsg = if (lastSnapshot.requiresLogin) {
+            val bannerMsg = if (snap.requiresLogin) {
                 "يرجى تسجيل الدخول في تبويب «لوحة الراوتر» أولاً حتى يتمكن التطبيق من جلب البيانات المباشرة من الراوتر."
             } else {
-                lastSnapshot.errorMessage.ifBlank {
+                snap.errorMessage.ifBlank {
                     "تأكد من الاتصال بشبكة Wi-Fi الخاصة براوتر ZLT S25 وتسجيل الدخول في «لوحة الراوتر»."
                 }
             }
@@ -170,7 +193,7 @@ class RouterTelemetryTabPanel(
                     amiri = amiri,
                     title = bannerTitle,
                     message = bannerMsg,
-                    isWarning = lastSnapshot.requiresLogin,
+                    isWarning = snap.requiresLogin,
                     onGoToRouterLogin = onGoToRouterTab,
                     onRefresh = onRequestRefresh
                 ),
@@ -182,19 +205,53 @@ class RouterTelemetryTabPanel(
     }
 
     // =========================================================================
-    // Tab 2: Connected Devices
+    // Tab: Smart Advisor
+    // =========================================================================
+    private fun renderAdvisorTab() {
+        val snap = uiState.snapshot
+        renderHeaderWithStatusIfNeeded(
+            "الاقتراحات الذكية",
+            "تحليل محلي للإشارة والاستهلاك والأجهزة • ${formatTimestamp(snap.fetchedAtMs)}"
+        )
+        SmartAdvisorTabView.render(
+            context = context,
+            container = contentColumn,
+            amiri = amiri,
+            snapshot = snap,
+            advisorOutput = uiState.advisorOutput,
+            serviceState = uiState.serviceState,
+            notificationEnabled = uiState.notificationEnabled,
+            notificationPermissionGranted = uiState.notificationPermissionGranted,
+            showHistoryExpanded = showAdvisorHistory,
+            onToggleHistory = {
+                showAdvisorHistory = !showAdvisorHistory
+                render()
+            },
+            onReanalyzeNow = onReanalyzeAdvisor,
+            onDismissRecommendation = onDismissRecommendation,
+            onRestoreDismissed = onRestoreDismissed,
+            onNavigateToTargetTab = onNavigateToTargetTab,
+            onToggleNotificationService = onToggleNotificationService,
+            onTogglePauseService = onTogglePauseService,
+            onOpenRouterLogin = onGoToRouterTab
+        )
+    }
+
+    // =========================================================================
+    // Tab: Connected Devices
     // =========================================================================
     private fun renderDevicesTab() {
-        val devices = lastSnapshot.devices
+        val snap = uiState.snapshot
+        val devices = snap.devices
         val wifiCount = devices.count { it.isWireless }
         val lanCount = devices.size - wifiCount
+        val newIds = uiState.advisorOutput.newUnrecognizedDeviceIds
 
         renderHeaderWithStatusIfNeeded(
             "الأجهزة المتصلة بالراوتر",
-            "آخر تحديث: ${formatTimestamp(lastSnapshot.fetchedAtMs)}"
+            "آخر تحديث: ${formatTimestamp(snap.fetchedAtMs)}"
         )
 
-        // Summary KPI Strip
         val kpiRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -236,7 +293,6 @@ class RouterTelemetryTabPanel(
             }
         )
 
-        // Filter row
         val filterRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         val filters = listOf(
             DeviceFilter.ALL to "الكل (${devices.size})",
@@ -271,7 +327,7 @@ class RouterTelemetryTabPanel(
         if (filtered.isEmpty()) {
             val emptyCard = makeCard(context)
             emptyCard.addView(TextView(context).apply {
-                text = if (lastSnapshot.sourceAvailable) {
+                text = if (snap.sourceAvailable) {
                     "لا توجد أجهزة مطابقة ضمن هذا القسم حالياً."
                 } else {
                     "لم يتم جلب قائمة الأجهزة بعد. تأكد من الاتصال بالراوتر أو تسجيل الدخول."
@@ -287,6 +343,7 @@ class RouterTelemetryTabPanel(
 
         for (dev in filtered) {
             val card = makeCard(context)
+            val isNew = dev.id in newIds
             val topLine = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -309,6 +366,16 @@ class RouterTelemetryTabPanel(
                 )
             )
             card.addView(topLine)
+
+            if (isNew) {
+                card.addView(
+                    makeBadge(context, "جهاز جديد — غير مسجل في السجل المحلي سابقاً", COLOR_WARN, COLOR_WARN_SOFT),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(context, 4)
+                        bottomMargin = dp(context, 4)
+                    }
+                )
+            }
 
             if (dev.ipAddress.isNotBlank()) {
                 card.addView(makeMetricRow(context, "عنوان IP", dev.ipAddress, amiri))
@@ -336,13 +403,56 @@ class RouterTelemetryTabPanel(
     }
 
     // =========================================================================
-    // Tab 3: Live Connection Speed
+    // Tab: Live Connection Speed + Background Notification Controls
     // =========================================================================
     private fun renderSpeedTab() {
-        val sp = lastSnapshot.speed
+        val snap = uiState.snapshot
+        val sp = snap.speed
         renderHeaderWithStatusIfNeeded(
             "سرعة الاتصال الحية",
-            "التحديث التلقائي: ${if (isLivePollingActive) "نشط (كل 2.5 ثانية)" else "متوقف مؤقتاً"} • ${formatTimestamp(lastSnapshot.fetchedAtMs)}"
+            "التحديث: ${if (uiState.livePolling) "كل ${formatIntervalLabel(uiState.monitorIntervalMs)}" else "متوقف مؤقتاً"} • ${formatTimestamp(snap.fetchedAtMs)}"
+        )
+
+        // Speed Measurement Source & Confidence Strip
+        val sourceCard = makeCard(context)
+        val sourceRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        sourceRow.addView(TextView(context).apply {
+            text = "مصدر القياس: ${sp.source.arabicLabel}"
+            typeface = amiri ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(COLOR_DARK)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val confColor = when (sp.confidence) {
+            ConfidenceLevel.HIGH -> COLOR_SUCCESS
+            ConfidenceLevel.MEDIUM -> COLOR_PRIMARY
+            ConfidenceLevel.LOW -> COLOR_WARN
+        }
+        val confBg = when (sp.confidence) {
+            ConfidenceLevel.HIGH -> COLOR_SUCCESS_SOFT
+            ConfidenceLevel.MEDIUM -> COLOR_PRIMARY_SOFT
+            ConfidenceLevel.LOW -> COLOR_WARN_SOFT
+        }
+        sourceRow.addView(makeBadge(context, "الثقة: ${sp.confidence.arabicLabel}", confColor, confBg))
+        sourceCard.addView(sourceRow)
+
+        if (sp.sourceDetail.isNotBlank()) {
+            sourceCard.addView(TextView(context).apply {
+                text = sp.sourceDetail
+                typeface = amiri ?: Typeface.DEFAULT
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(COLOR_MUTED)
+                setPadding(0, dp(context, 4), 0, 0)
+            })
+        }
+        contentColumn.addView(
+            sourceCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(context, 10)
+            }
         )
 
         // Hero Download & Upload Speed Cards
@@ -357,9 +467,7 @@ class RouterTelemetryTabPanel(
             gravity = Gravity.CENTER
         })
         dlCard.addView(TextView(context).apply {
-            text = if (lastSnapshot.sourceAvailable) {
-                TelemetryFormatter.formatSpeedBytesPerSec(sp.downloadBytesPerSec)
-            } else "—"
+            text = if (snap.sourceAvailable) TelemetryFormatter.formatSpeedBitsPerSec(sp.downloadBytesPerSec) else "—"
             typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTextColor(COLOR_PRIMARY)
@@ -367,9 +475,7 @@ class RouterTelemetryTabPanel(
             setPadding(0, dp(context, 4), 0, dp(context, 2))
         })
         dlCard.addView(TextView(context).apply {
-            text = if (lastSnapshot.sourceAvailable) {
-                TelemetryFormatter.formatSpeedCompactKbOrMb(sp.downloadBytesPerSec)
-            } else ""
+            text = if (snap.sourceAvailable) TelemetryFormatter.formatSpeedBytesPerSec(sp.downloadBytesPerSec) else ""
             typeface = Typeface.DEFAULT
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(COLOR_MUTED)
@@ -385,9 +491,7 @@ class RouterTelemetryTabPanel(
             gravity = Gravity.CENTER
         })
         ulCard.addView(TextView(context).apply {
-            text = if (lastSnapshot.sourceAvailable) {
-                TelemetryFormatter.formatSpeedBytesPerSec(sp.uploadBytesPerSec)
-            } else "—"
+            text = if (snap.sourceAvailable) TelemetryFormatter.formatSpeedBitsPerSec(sp.uploadBytesPerSec) else "—"
             typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTextColor(COLOR_SUCCESS)
@@ -395,9 +499,7 @@ class RouterTelemetryTabPanel(
             setPadding(0, dp(context, 4), 0, dp(context, 2))
         })
         ulCard.addView(TextView(context).apply {
-            text = if (lastSnapshot.sourceAvailable) {
-                TelemetryFormatter.formatSpeedCompactKbOrMb(sp.uploadBytesPerSec)
-            } else ""
+            text = if (snap.sourceAvailable) TelemetryFormatter.formatSpeedBytesPerSec(sp.uploadBytesPerSec) else ""
             typeface = Typeface.DEFAULT
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(COLOR_MUTED)
@@ -438,7 +540,7 @@ class RouterTelemetryTabPanel(
         chartCard.addView(chartTitleRow)
 
         val chartView = SpeedHistoryChartView(context).apply {
-            submitSamples(lastSpeedHistory)
+            submitSamples(uiState.speedHistory)
         }
         chartCard.addView(
             chartView,
@@ -473,13 +575,18 @@ class RouterTelemetryTabPanel(
             )
         )
         if (sp.rsrp.isNotBlank()) netCard.addView(makeMetricRow(context, "RSRP", sp.rsrp, amiri))
+        if (sp.rsrq.isNotBlank()) netCard.addView(makeMetricRow(context, "RSRQ", sp.rsrq, amiri))
         if (sp.sinr.isNotBlank()) netCard.addView(makeMetricRow(context, "SINR", sp.sinr, amiri))
+        if (sp.rssi.isNotBlank()) netCard.addView(makeMetricRow(context, "RSSI", sp.rssi, amiri))
+        if (sp.gatewayLatencyMs >= 0L) {
+            netCard.addView(makeMetricRow(context, "زمن استجابة البوابة", "${sp.gatewayLatencyMs} ms", amiri))
+        }
         netCard.addView(makeMetricRow(context, "عنوان WAN IP", sp.wanIp.ifBlank { "—" }, amiri))
         netCard.addView(
             makeMetricRow(
                 context,
                 "مدة الجلسة الحالية",
-                TelemetryFormatter.formatDuration(lastSnapshot.usage.sessionDurationSec),
+                TelemetryFormatter.formatDuration(snap.usage.sessionDurationSec),
                 amiri
             )
         )
@@ -490,12 +597,115 @@ class RouterTelemetryTabPanel(
             }
         )
 
+        // Background Speed Notification & Polling Interval Card
+        val svcCard = makeCard(context)
+        val svcHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(context, 6))
+        }
+        svcHeader.addView(TextView(context).apply {
+            text = "مراقبة السرعة في إشعارات الهاتف"
+            typeface = amiri ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(COLOR_PRIMARY)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val stColor = when (uiState.serviceState) {
+            MonitorServiceState.RUNNING -> COLOR_SUCCESS
+            MonitorServiceState.PAUSED -> COLOR_WARN
+            MonitorServiceState.STOPPED -> COLOR_MUTED
+        }
+        val stBg = when (uiState.serviceState) {
+            MonitorServiceState.RUNNING -> COLOR_SUCCESS_SOFT
+            MonitorServiceState.PAUSED -> COLOR_WARN_SOFT
+            MonitorServiceState.STOPPED -> COLOR_CHIP
+        }
+        svcHeader.addView(makeBadge(context, uiState.serviceState.arabicLabel, stColor, stBg))
+        svcCard.addView(svcHeader)
+
+        svcCard.addView(TextView(context).apply {
+            text = "يستمر الإشعار بتحديث سرعة التنزيل والرفع الفعلية في الخلفية وعند إغلاق الشاشة، وفق صلاحيات النظام."
+            typeface = amiri ?: Typeface.DEFAULT
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(COLOR_MUTED)
+            setPadding(0, 0, 0, dp(context, 8))
+        })
+
+        if (!uiState.notificationPermissionGranted) {
+            svcCard.addView(TextView(context).apply {
+                text = "تنبيه: يرجى منح صلاحية الإشعارات لعرض السرعة في شريط النظام."
+                typeface = amiri ?: Typeface.DEFAULT
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(COLOR_WARN)
+                setPadding(0, 0, 0, dp(context, 8))
+            })
+        }
+
+        val svcBtnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(context, 10))
+        }
+        val notifToggleText = if (uiState.notificationEnabled && uiState.serviceState != MonitorServiceState.STOPPED) {
+            "إيقاف الإشعار"
+        } else {
+            "تفعيل إشعار السرعة"
+        }
+        svcBtnRow.addView(
+            makeActionButton(
+                context,
+                notifToggleText,
+                amiri,
+                primary = uiState.serviceState == MonitorServiceState.STOPPED,
+                onClick = onToggleNotificationService
+            ).apply { contentDescription = notifToggleText },
+            LinearLayout.LayoutParams(0, dp(context, 48), 1f).apply { marginEnd = dp(context, 8) }
+        )
+        if (uiState.serviceState != MonitorServiceState.STOPPED) {
+            val pauseText = if (uiState.serviceState == MonitorServiceState.PAUSED) "استئناف" else "إيقاف مؤقت"
+            svcBtnRow.addView(
+                makeActionButton(context, pauseText, amiri, primary = false, onClick = onTogglePauseService).apply {
+                    contentDescription = pauseText
+                },
+                LinearLayout.LayoutParams(0, dp(context, 48), 1f)
+            )
+        }
+        svcCard.addView(svcBtnRow)
+
+        svcCard.addView(TextView(context).apply {
+            text = "فاصل تحديث القياس والإشعار"
+            typeface = amiri ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(COLOR_DARK)
+            setPadding(0, 0, 0, dp(context, 6))
+        })
+
+        val intervalRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val intervals = listOf(1000L to "1 ث", 2500L to "2.5 ث", 5000L to "5 ث", 10_000L to "10 ث")
+        intervals.forEachIndexed { idx, (ms, label) ->
+            intervalRow.addView(
+                makeActionButton(context, label, amiri, primary = uiState.monitorIntervalMs == ms) {
+                    onChangeMonitorIntervalMs(ms)
+                }.apply { contentDescription = "تحديث كل $label" },
+                LinearLayout.LayoutParams(0, dp(context, 48), 1f).apply {
+                    if (idx < intervals.lastIndex) marginEnd = dp(context, 6)
+                }
+            )
+        }
+        svcCard.addView(intervalRow)
+        contentColumn.addView(
+            svcCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(context, 12)
+            }
+        )
+
         contentColumn.addView(
             makeActionButton(
                 context,
-                if (isLivePollingActive) "إيقاف التحديث الحي مؤقتاً" else "تشغيل التحديث الحي",
+                if (uiState.livePolling) "إيقاف التحديث داخل الشاشة مؤقتاً" else "تشغيل التحديث داخل الشاشة",
                 amiri,
-                primary = !isLivePollingActive,
+                primary = !uiState.livePolling,
                 onClick = onToggleLivePolling
             ),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 48))
@@ -503,17 +713,69 @@ class RouterTelemetryTabPanel(
     }
 
     // =========================================================================
-    // Tab 4: Data Consumption / Usage
+    // Tab: Data Consumption / Usage + Quota Forecast & Thresholds
     // =========================================================================
     private fun renderUsageTab() {
-        val u = lastSnapshot.usage
+        val snap = uiState.snapshot
+        val u = snap.usage
+        val adv = uiState.advisorOutput
         renderHeaderWithStatusIfNeeded(
             "حجم استهلاك البيانات",
-            "إحصائيات الاستهلاك الفعلية من الراوتر • ${formatTimestamp(lastSnapshot.fetchedAtMs)}"
+            "إحصائيات الاستهلاك الفعلية من الراوتر • ${formatTimestamp(snap.fetchedAtMs)}"
         )
 
-        fun addUsageSectionCard(title: String, rx: Long, tx: Long, total: Long, durationSec: Long, quotaBytes: Long = 0L) {
+        // Forecast & Remaining Quota Card
+        val forecastCard = makeCard(context)
+        forecastCard.addView(TextView(context).apply {
+            text = "ملخص اليوم وتوقعات الباقة"
+            typeface = amiri ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            setTextColor(COLOR_PRIMARY)
+            setPadding(0, 0, 0, dp(context, 6))
+        })
+        forecastCard.addView(
+            makeMetricRow(
+                context,
+                "الاستهلاك اليومي الملاحظ",
+                adv.dailyUsedBytes?.let { TelemetryFormatter.formatBytes(it) } ?: "غير متاح",
+                amiri
+            )
+        )
+        forecastCard.addView(
+            makeMetricRow(
+                context,
+                "المتبقي من الباقة",
+                adv.remainingQuotaBytes?.let { TelemetryFormatter.formatBytes(it) } ?: "غير محدد بالراوتر",
+                amiri,
+                COLOR_PRIMARY
+            )
+        )
+        forecastCard.addView(
+            makeMetricRow(
+                context,
+                "معدل الاستهلاك اليومي",
+                adv.averageDailyBytes?.let { "${TelemetryFormatter.formatBytes(it)} / يوم" } ?: "بانتظار ساعة قراءات",
+                amiri
+            )
+        )
+        forecastCard.addView(makeMetricRow(context, "ثقة التوقع", adv.forecastConfidence.arabicLabel, amiri))
+        forecastCard.addView(TextView(context).apply {
+            text = adv.forecastMessage
+            typeface = amiri ?: Typeface.DEFAULT
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(COLOR_DARK)
+            setPadding(0, dp(context, 4), 0, 0)
+        })
+        contentColumn.addView(
+            forecastCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(context, 12)
+            }
+        )
+
+        fun addUsageSectionCard(title: String, rx: Long?, tx: Long?, total: Long, durationSec: Long, quotaBytes: Long = 0L) {
             val card = makeCard(context)
+            val hasData = rx != null || tx != null
             val topRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -526,16 +788,39 @@ class RouterTelemetryTabPanel(
                 setTextColor(COLOR_PRIMARY)
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-            topRow.addView(makeBadge(context, TelemetryFormatter.formatBytes(total), COLOR_DARK, COLOR_PRIMARY_SOFT))
+            topRow.addView(
+                makeBadge(
+                    context,
+                    if (hasData) TelemetryFormatter.formatBytes(total) else "غير متاح",
+                    COLOR_DARK,
+                    COLOR_PRIMARY_SOFT
+                )
+            )
             card.addView(topRow)
 
-            card.addView(makeMetricRow(context, "بيانات التحميل (Download)", TelemetryFormatter.formatBytes(rx), amiri, COLOR_PRIMARY))
-            card.addView(makeMetricRow(context, "بيانات الرفع (Upload)", TelemetryFormatter.formatBytes(tx), amiri, COLOR_SUCCESS))
+            card.addView(
+                makeMetricRow(
+                    context,
+                    "بيانات التحميل (Download)",
+                    rx?.let { TelemetryFormatter.formatBytes(it) } ?: "غير متاح",
+                    amiri,
+                    COLOR_PRIMARY
+                )
+            )
+            card.addView(
+                makeMetricRow(
+                    context,
+                    "بيانات الرفع (Upload)",
+                    tx?.let { TelemetryFormatter.formatBytes(it) } ?: "غير متاح",
+                    amiri,
+                    COLOR_SUCCESS
+                )
+            )
             if (durationSec > 0L) {
                 card.addView(makeMetricRow(context, "المدة الزمنية", TelemetryFormatter.formatDuration(durationSec), amiri))
             }
 
-            if (total > 0L) {
+            if (hasData && total > 0L && rx != null) {
                 val dlRatio = rx.toFloat() / total.toFloat()
                 card.addView(TextView(context).apply {
                     text = "نسبة التحميل مقابل الرفع"
@@ -550,18 +835,18 @@ class RouterTelemetryTabPanel(
                 )
             }
 
-            if (quotaBytes > 0L) {
+            if (quotaBytes > 0L && hasData) {
                 val quotaFraction = (total.toFloat() / quotaBytes.toFloat()).coerceIn(0f, 1f)
                 val pct = (quotaFraction * 100f).toInt()
                 card.addView(TextView(context).apply {
                     text = "الاستهلاك من الباقة (${TelemetryFormatter.formatBytes(quotaBytes)}): $pct%"
                     typeface = amiri ?: Typeface.DEFAULT_BOLD
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setTextColor(if (pct >= 85) COLOR_WARN else COLOR_DARK)
+                    setTextColor(if (pct >= uiState.monthlyAlertPercent) COLOR_WARN else COLOR_DARK)
                     setPadding(0, dp(context, 8), 0, dp(context, 4))
                 })
                 card.addView(
-                    makeProportionalBar(context, quotaFraction, if (pct >= 85) COLOR_WARN else COLOR_PRIMARY),
+                    makeProportionalBar(context, quotaFraction, if (pct >= uiState.monthlyAlertPercent) COLOR_WARN else COLOR_PRIMARY),
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 8))
                 )
             }
@@ -581,7 +866,6 @@ class RouterTelemetryTabPanel(
             total = u.sessionTotalBytes,
             durationSec = u.sessionDurationSec
         )
-
         addUsageSectionCard(
             title = "الاستهلاك الشهري",
             rx = u.monthlyRxBytes,
@@ -590,7 +874,6 @@ class RouterTelemetryTabPanel(
             durationSec = 0L,
             quotaBytes = u.monthlyLimitBytes
         )
-
         addUsageSectionCard(
             title = "الاستهلاك الإجمالي التراكمي",
             rx = u.totalRxBytes,
@@ -598,19 +881,76 @@ class RouterTelemetryTabPanel(
             total = u.allTimeTotalBytes,
             durationSec = u.totalDurationSec
         )
+
+        // Customizable Alert Thresholds Card
+        val threshCard = makeCard(context)
+        threshCard.addView(TextView(context).apply {
+            text = "تخصيص تنبيهات الاستهلاك"
+            typeface = amiri ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(COLOR_PRIMARY)
+            setPadding(0, 0, 0, dp(context, 6))
+        })
+
+        val pctRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(context, 4), 0, dp(context, 8))
+        }
+        pctRow.addView(TextView(context).apply {
+            text = "تنبيه الباقة الشهرية عند: ${uiState.monthlyAlertPercent}%"
+            typeface = amiri ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(COLOR_DARK)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        pctRow.addView(
+            makeActionButton(context, "-5%", amiri, primary = false) {
+                onUpdateMonthlyAlertPercent((uiState.monthlyAlertPercent - 5).coerceIn(50, 99))
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 48)).apply { marginEnd = dp(context, 6) }
+        )
+        pctRow.addView(
+            makeActionButton(context, "+5%", amiri, primary = false) {
+                onUpdateMonthlyAlertPercent((uiState.monthlyAlertPercent + 5).coerceIn(50, 99))
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 48))
+        )
+        threshCard.addView(pctRow)
+
+        threshCard.addView(TextView(context).apply {
+            text = "حد التنبيه اليومي (${TelemetryFormatter.formatBytes(uiState.dailyAlertMb * 1024L * 1024L)}):"
+            typeface = amiri ?: Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(COLOR_MUTED)
+            setPadding(0, 0, 0, dp(context, 6))
+        })
+        val dailyRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val dailyPresets = listOf(1024L to "1 GB", 2048L to "2 GB", 3072L to "3 GB", 5120L to "5 GB", 10240L to "10 GB")
+        dailyPresets.forEachIndexed { idx, (mb, label) ->
+            dailyRow.addView(
+                makeActionButton(context, label, amiri, primary = uiState.dailyAlertMb == mb) {
+                    onUpdateDailyAlertMb(mb)
+                },
+                LinearLayout.LayoutParams(0, dp(context, 48), 1f).apply {
+                    if (idx < dailyPresets.lastIndex) marginEnd = dp(context, 4)
+                }
+            )
+        }
+        threshCard.addView(dailyRow)
+        contentColumn.addView(threshCard)
     }
 
     // =========================================================================
-    // Tab 5: Per-Device Consumption & Connection Speed
+    // Tab: Per-Device Consumption & Connection Speed
     // =========================================================================
     private fun renderPerDeviceTrafficTab() {
-        val devices = lastSnapshot.devices
+        val snap = uiState.snapshot
+        val devices = snap.devices
         renderHeaderWithStatusIfNeeded(
             "سحبية وسرعة كل جهاز",
-            "تفصيل الاستهلاك والسرعة لكل جهاز متصل • ${formatTimestamp(lastSnapshot.fetchedAtMs)}"
+            "تفصيل الاستهلاك والسرعة لكل جهاز متصل • ${formatTimestamp(snap.fetchedAtMs)}"
         )
 
-        // Sort controls
         val sortRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         val sorts = listOf(
             PerDeviceSort.CONSUMPTION to "الأكثر سحباً",
@@ -652,7 +992,7 @@ class RouterTelemetryTabPanel(
         val hasAnyPerDeviceSpeed = devices.any { it.totalBps != null || it.linkRateMbps != null }
         val totalCombinedDeviceBytes = devices.sumOf { it.totalBytes ?: 0L }.coerceAtLeast(1L)
 
-        if (lastSnapshot.sourceAvailable && !hasAnyPerDeviceBytes) {
+        if (snap.sourceAvailable && !hasAnyPerDeviceBytes) {
             val noteCard = makeCard(context).apply {
                 background = GradientDrawable().apply {
                     cornerRadius = dp(ctx = context, value = 12).toFloat()
@@ -717,7 +1057,6 @@ class RouterTelemetryTabPanel(
             )
             card.addView(headRow)
 
-            // Divider
             card.addView(
                 View(context).apply { setBackgroundColor(COLOR_DIVIDER) },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 1)).apply {
@@ -726,7 +1065,6 @@ class RouterTelemetryTabPanel(
                 }
             )
 
-            // Per-device Consumption ("سحبية الجهاز")
             val devTotalBytes = dev.totalBytes
             val devRxText = dev.rxBytes?.let { TelemetryFormatter.formatBytes(it) } ?: "غير متاح من الراوتر"
             val devTxText = dev.txBytes?.let { TelemetryFormatter.formatBytes(it) } ?: "غير متاح من الراوتر"
@@ -754,10 +1092,9 @@ class RouterTelemetryTabPanel(
                 )
             }
 
-            // Per-device Connection Speed ("سرعة اتصال الجهاز")
-            val dlBpsText = dev.downloadBps?.let { TelemetryFormatter.formatSpeedBytesPerSec(it) }
+            val dlBpsText = dev.downloadBps?.let { TelemetryFormatter.formatSpeedBitsPerSec(it) }
                 ?: if (dev.rxBytes != null) "بانتظار القراءة التالية..." else "غير متاح من الراوتر"
-            val ulBpsText = dev.uploadBps?.let { TelemetryFormatter.formatSpeedBytesPerSec(it) }
+            val ulBpsText = dev.uploadBps?.let { TelemetryFormatter.formatSpeedBitsPerSec(it) }
                 ?: if (dev.txBytes != null) "بانتظار القراءة التالية..." else "غير متاح من الراوتر"
 
             card.addView(makeMetricRow(context, "سرعة التحميل الحالية", dlBpsText, amiri, COLOR_SUCCESS))
@@ -779,6 +1116,16 @@ class RouterTelemetryTabPanel(
                     bottomMargin = dp(context, 10)
                 }
             )
+        }
+    }
+
+    private fun formatIntervalLabel(ms: Long): String {
+        return when (ms) {
+            1000L -> "ثانية"
+            2500L -> "2.5 ثانية"
+            5000L -> "5 ثوانٍ"
+            10_000L -> "10 ثوانٍ"
+            else -> "${ms / 1000.0} ث"
         }
     }
 }

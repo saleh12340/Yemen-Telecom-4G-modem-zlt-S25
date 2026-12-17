@@ -10,6 +10,7 @@
     <string name="btn_retry">إعادة المحاولة</string>
     <string name="btn_switch_scheme">تبديل HTTP/HTTPS</string>
     <string name="tab_router">لوحة الراوتر</string>
+    <string name="tab_advisor">الاقتراحات الذكية</string>
     <string name="tab_devices">الأجهزة المتصلة</string>
     <string name="tab_speed">سرعة الاتصال</string>
     <string name="tab_usage">حجم الاستهلاك</string>

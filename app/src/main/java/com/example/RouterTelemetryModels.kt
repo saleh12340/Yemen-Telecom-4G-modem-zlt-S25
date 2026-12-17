@@ -2,33 +2,60 @@ package com.example
 
 import java.util.Locale
 
+enum class SpeedMeasurementSource(val arabicLabel: String) {
+    DIRECT_THROUGHPUT("قياس مباشر"),
+    COUNTER_DELTA("محسوب من عدادات البيانات"),
+    NO_RECENT_READING("لا توجد قراءة حديثة"),
+    DISCONNECTED("غير متصل بالراوتر")
+}
+
+enum class ConfidenceLevel(val arabicLabel: String) {
+    HIGH("مرتفعة"),
+    MEDIUM("متوسطة"),
+    LOW("منخفضة")
+}
+
+enum class SeverityLevel(val arabicLabel: String) {
+    HIGH("عالية"),
+    MEDIUM("متوسطة"),
+    LOW("منخفضة")
+}
+
 data class SpeedStats(
-    val downloadBytesPerSec: Long = 0L,
-    val uploadBytesPerSec: Long = 0L,
+    val downloadBytesPerSec: Long? = null,
+    val uploadBytesPerSec: Long? = null,
+    val source: SpeedMeasurementSource = SpeedMeasurementSource.NO_RECENT_READING,
+    val confidence: ConfidenceLevel = ConfidenceLevel.LOW,
+    val sourceDetail: String = "",
     val networkMode: String = "",
     val band: String = "",
     val signalBars: Int = -1,
     val rsrp: String = "",
+    val rsrq: String = "",
     val sinr: String = "",
+    val rssi: String = "",
     val wanIp: String = "",
-    val hasLiveRate: Boolean = false
-)
+    val gatewayLatencyMs: Long = -1L
+) {
+    val hasValidSpeed: Boolean
+        get() = downloadBytesPerSec != null && uploadBytesPerSec != null
+}
 
 data class UsageStats(
-    val sessionRxBytes: Long = 0L,
-    val sessionTxBytes: Long = 0L,
+    val sessionRxBytes: Long? = null,
+    val sessionTxBytes: Long? = null,
     val sessionDurationSec: Long = 0L,
-    val monthlyRxBytes: Long = 0L,
-    val monthlyTxBytes: Long = 0L,
+    val monthlyRxBytes: Long? = null,
+    val monthlyTxBytes: Long? = null,
     val monthlyLimitBytes: Long = 0L,
-    val totalRxBytes: Long = 0L,
-    val totalTxBytes: Long = 0L,
+    val totalRxBytes: Long? = null,
+    val totalTxBytes: Long? = null,
     val totalDurationSec: Long = 0L,
     val hasUsageData: Boolean = false
 ) {
-    val sessionTotalBytes: Long get() = sessionRxBytes + sessionTxBytes
-    val monthlyTotalBytes: Long get() = monthlyRxBytes + monthlyTxBytes
-    val allTimeTotalBytes: Long get() = totalRxBytes + totalTxBytes
+    val sessionTotalBytes: Long get() = (sessionRxBytes ?: 0L) + (sessionTxBytes ?: 0L)
+    val monthlyTotalBytes: Long get() = (monthlyRxBytes ?: 0L) + (monthlyTxBytes ?: 0L)
+    val allTimeTotalBytes: Long get() = (totalRxBytes ?: 0L) + (totalTxBytes ?: 0L)
 }
 
 data class ConnectedDeviceInfo(
@@ -60,14 +87,17 @@ data class ConnectedDeviceInfo(
 
 data class SpeedSample(
     val timestampMs: Long,
+    val monotonicMs: Long,
     val downloadBytesPerSec: Long,
     val uploadBytesPerSec: Long
 )
 
 data class RouterTelemetrySnapshot(
     val fetchedAtMs: Long = System.currentTimeMillis(),
+    val monotonicMs: Long = 0L,
     val sourceAvailable: Boolean = false,
     val requiresLogin: Boolean = false,
+    val wifiConnected: Boolean = true,
     val routerUrl: String = RouterNetworkHelper.DEFAULT_ROUTER_URL,
     val errorMessage: String = "",
     val speed: SpeedStats = SpeedStats(),
@@ -87,22 +117,29 @@ object TelemetryFormatter {
         }
     }
 
-    fun formatSpeedBytesPerSec(bytesPerSec: Long): String {
-        val safe = bytesPerSec.coerceAtLeast(0L)
-        val bitsPerSec = safe * 8.0
+    /**
+     * Formats speed in bits/sec units (bps, Kbps, Mbps, Gbps) cleanly.
+     */
+    fun formatSpeedBitsPerSec(bytesPerSec: Long?): String {
+        if (bytesPerSec == null || bytesPerSec < 0L) return "—"
+        val bitsPerSec = bytesPerSec.toDouble() * 8.0
         return when {
-            safe < 1024L -> String.format(Locale.US, "%d B/s", safe)
-            bitsPerSec < 1_000_000.0 -> String.format(Locale.US, "%.1f KB/s", safe / 1024.0)
-            else -> String.format(Locale.US, "%.2f Mbps", bitsPerSec / 1_000_000.0)
+            bitsPerSec < 1_000.0 -> String.format(Locale.US, "%.0f bps", bitsPerSec)
+            bitsPerSec < 1_000_000.0 -> String.format(Locale.US, "%.1f Kbps", bitsPerSec / 1_000.0)
+            bitsPerSec < 1_000_000_000.0 -> String.format(Locale.US, "%.2f Mbps", bitsPerSec / 1_000_000.0)
+            else -> String.format(Locale.US, "%.2f Gbps", bitsPerSec / 1_000_000_000.0)
         }
     }
 
-    fun formatSpeedCompactKbOrMb(bytesPerSec: Long): String {
-        val safe = bytesPerSec.coerceAtLeast(0L)
+    /**
+     * Formats speed in byte/sec units (B/s, KB/s, MB/s).
+     */
+    fun formatSpeedBytesPerSec(bytesPerSec: Long?): String {
+        if (bytesPerSec == null || bytesPerSec < 0L) return "—"
         return when {
-            safe < 1024L -> String.format(Locale.US, "%d B/s", safe)
-            safe < 1024L * 1024L -> String.format(Locale.US, "%.1f KB/s", safe / 1024.0)
-            else -> String.format(Locale.US, "%.2f MB/s", safe / (1024.0 * 1024.0))
+            bytesPerSec < 1024L -> String.format(Locale.US, "%d B/s", bytesPerSec)
+            bytesPerSec < 1024L * 1024L -> String.format(Locale.US, "%.1f KB/s", bytesPerSec / 1024.0)
+            else -> String.format(Locale.US, "%.2f MB/s", bytesPerSec / (1024.0 * 1024.0))
         }
     }
 

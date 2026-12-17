@@ -19,9 +19,12 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 data class NetworkDiagnosticSnapshot(
+    val wifiAvailable: Boolean,
     val wifiConnected: Boolean,
     val wifiBoundToProcess: Boolean,
+    val routerRequestBoundToWifi: Boolean,
     val mobileDataAvailable: Boolean,
+    val defaultActiveNetworkLabel: String,
     val localWifiIp: String,
     val detectedGatewayIp: String
 )
@@ -247,6 +250,23 @@ object RouterNetworkHelper {
         }
     }
 
+    fun describeDefaultActiveNetwork(cm: ConnectivityManager): String {
+        return try {
+            val active = cm.activeNetwork ?: return "غير متاح"
+            val caps = cm.getNetworkCapabilities(active) ?: return "شبكة نشطة"
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi + بيانات الهاتف"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "بيانات الهاتف (Cellular)"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "شبكة سلكية Ethernet"
+                else -> "شبكة أخرى"
+            }
+        } catch (_: Exception) {
+            "غير معروف"
+        }
+    }
+
     fun collectDiagnostics(
         cm: ConnectivityManager,
         preferredWifiNet: Network?
@@ -258,9 +278,12 @@ object RouterNetworkHelper {
             null
         }
         return NetworkDiagnosticSnapshot(
+            wifiAvailable = wifiNet != null,
             wifiConnected = wifiNet != null,
             wifiBoundToProcess = wifiNet != null && boundNet == wifiNet,
+            routerRequestBoundToWifi = wifiNet != null,
             mobileDataAvailable = hasMobileDataNetwork(cm),
+            defaultActiveNetworkLabel = describeDefaultActiveNetwork(cm),
             localWifiIp = resolveLocalWifiIp(cm, wifiNet),
             detectedGatewayIp = resolveGatewayIp(cm, wifiNet)
         )

@@ -170,14 +170,9 @@ object RouterDiagnosticsDialog {
         }
 
         addInfoRow(
-            "حالة Wi-Fi",
-            if (snapshot.wifiConnected) "متصلة" else "غير متصلة",
+            "توفر شبكة Wi-Fi واتصالها",
+            if (snapshot.wifiAvailable && snapshot.wifiConnected) "متاحة ومتصلة" else "غير متصلة",
             if (snapshot.wifiConnected) COLOR_SUCCESS else COLOR_DANGER
-        )
-        addInfoRow(
-            "ربط مسار الراوتر بالـ Wi-Fi",
-            if (snapshot.wifiBoundToProcess) "مفعّل (تلقائي)" else "افتراضي",
-            if (snapshot.wifiBoundToProcess) COLOR_SUCCESS else COLOR_MUTED
         )
         addInfoRow(
             "بيانات الهاتف (تعمل بالتوازي)",
@@ -185,11 +180,26 @@ object RouterDiagnosticsDialog {
             COLOR_DARK
         )
         addInfoRow(
+            "الشبكة الافتراضية للنظام",
+            snapshot.defaultActiveNetworkLabel,
+            COLOR_PRIMARY
+        )
+        addInfoRow(
+            "اختيار شبكة Wi-Fi للراوتر",
+            if (snapshot.routerRequestBoundToWifi) "تم تحديد شبكة Wi-Fi" else "غير محددة",
+            if (snapshot.routerRequestBoundToWifi) COLOR_SUCCESS else COLOR_DANGER
+        )
+        addInfoRow(
+            "ربط طلبات الراوتر عبر Wi-Fi",
+            if (snapshot.routerRequestBoundToWifi) "مربوطة لكل طلب (مع بقاء الإنترنت العام على النظام)" else "غير مربوطة",
+            if (snapshot.routerRequestBoundToWifi) COLOR_SUCCESS else COLOR_MUTED
+        )
+        addInfoRow(
             "عنوان الجهاز المحلي",
             snapshot.localWifiIp.ifBlank { "غير متوفر" }
         )
         addInfoRow(
-            "البوابة المكتشفة تلقائياً",
+            "بوابة الراوتر المكتشفة",
             snapshot.detectedGatewayIp
         )
         addInfoRow(

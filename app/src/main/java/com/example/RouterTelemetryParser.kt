@@ -4,7 +4,7 @@ import java.util.Locale
 
 /**
  * Pure parser for ZLT S25 / Tozed (tozed_reqproc) and standard LTE CPE JSON responses.
- * Uses pure-Kotlin JSON parsing so it runs identically on Android devices and JVM unit tests.
+ * Integrates SpeedMeasurementEngine for high-precision monotonic speed calculation.
  */
 object RouterTelemetryParser {
 
@@ -12,22 +12,32 @@ object RouterTelemetryParser {
         rawJson: String,
         routerUrl: String,
         previousSnapshot: RouterTelemetrySnapshot? = null,
-        nowMs: Long = System.currentTimeMillis()
+        speedEngine: SpeedMeasurementEngine? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        monotonicMs: Long = speedEngine?.currentMonotonicTimeMs() ?: nowMs,
+        gatewayLatencyMs: Long = -1L,
+        wifiConnected: Boolean = true
     ): RouterTelemetrySnapshot {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty() || !trimmed.startsWith("{")) {
             return RouterTelemetrySnapshot(
                 fetchedAtMs = nowMs,
+                monotonicMs = monotonicMs,
                 sourceAvailable = false,
                 requiresLogin = trimmed.contains("login", ignoreCase = true) ||
                     trimmed.contains("password", ignoreCase = true),
+                wifiConnected = wifiConnected,
                 routerUrl = routerUrl,
-                errorMessage = "لم يُرجع الراوتر بيانات JSON صالحة بعد."
+                errorMessage = "لم يُرجع الراوتر بيانات JSON صالحة بعد.",
+                speed = SpeedStats(
+                    source = if (wifiConnected) SpeedMeasurementSource.NO_RECENT_READING else SpeedMeasurementSource.DISCONNECTED,
+                    confidence = ConfidenceLevel.LOW,
+                    gatewayLatencyMs = gatewayLatencyMs
+                )
             )
         }
 
         return try {
-            @Suppress("UNCHECKED_CAST")
             val root = SimpleJson.parseObject(trimmed)
             val dataMap = unwrapDataMap(root)
 
@@ -41,27 +51,34 @@ object RouterTelemetryParser {
             if (!hasCoreFields && explicitlyLoggedOut) {
                 return RouterTelemetrySnapshot(
                     fetchedAtMs = nowMs,
+                    monotonicMs = monotonicMs,
                     sourceAvailable = false,
                     requiresLogin = true,
+                    wifiConnected = wifiConnected,
                     routerUrl = routerUrl,
-                    errorMessage = "يرجى تسجيل الدخول في تبويب «لوحة الراوتر» لعرض البيانات."
+                    errorMessage = "يرجى تسجيل الدخول في تبويب «لوحة الراوتر» لعرض البيانات.",
+                    speed = SpeedStats(
+                        source = SpeedMeasurementSource.NO_RECENT_READING,
+                        confidence = ConfidenceLevel.LOW,
+                        gatewayLatencyMs = gatewayLatencyMs
+                    )
                 )
             }
 
-            val rxSpeed = parseRateToBytesPerSec(
+            val directRxSpeed = pickNullableRateToBytesPerSec(
                 dataMap,
                 "realtime_rx_thrpt", "rx_thrpt", "down_speed", "download_speed", "rx_speed", "cur_down_speed"
             )
-            val txSpeed = parseRateToBytesPerSec(
+            val directTxSpeed = pickNullableRateToBytesPerSec(
                 dataMap,
                 "realtime_tx_thrpt", "tx_thrpt", "up_speed", "upload_speed", "tx_speed", "cur_up_speed"
             )
 
-            val sessionRx = parseSizeToBytes(
+            val sessionRx = parseNullableSizeToBytes(
                 dataMap,
                 "realtime_rx_bytes", "rx_bytes", "cur_rx_bytes", "session_rx_bytes"
             )
-            val sessionTx = parseSizeToBytes(
+            val sessionTx = parseNullableSizeToBytes(
                 dataMap,
                 "realtime_tx_bytes", "tx_bytes", "cur_tx_bytes", "session_tx_bytes"
             )
@@ -70,51 +87,66 @@ object RouterTelemetryParser {
                 "realtime_time", "online_time", "connect_time", "uptime"
             )
 
-            val monthlyRx = parseSizeToBytes(
+            val monthlyRx = parseNullableSizeToBytes(
                 dataMap,
                 "monthly_rx_bytes", "month_rx_bytes", "mon_rx_bytes"
             )
-            val monthlyTx = parseSizeToBytes(
+            val monthlyTx = parseNullableSizeToBytes(
                 dataMap,
                 "monthly_tx_bytes", "month_tx_bytes", "mon_tx_bytes"
             )
-            val monthlyLimit = parseSizeToBytes(
+            val monthlyLimit = parseNullableSizeToBytes(
                 dataMap,
                 "data_volume_limit_size", "monthly_limit", "flux_limit"
-            )
+            ) ?: 0L
 
-            val totalRx = parseSizeToBytes(
+            val totalRx = parseNullableSizeToBytes(
                 dataMap,
                 "total_rx_bytes", "all_rx_bytes", "history_rx_bytes"
-            ).let { if (it > 0L) it else maxOf(monthlyRx, sessionRx) }
+            ) ?: monthlyRx ?: sessionRx
 
-            val totalTx = parseSizeToBytes(
+            val totalTx = parseNullableSizeToBytes(
                 dataMap,
                 "total_tx_bytes", "all_tx_bytes", "history_tx_bytes"
-            ).let { if (it > 0L) it else maxOf(monthlyTx, sessionTx) }
+            ) ?: monthlyTx ?: sessionTx
 
             val totalDuration = parseLongField(dataMap, "total_time", "all_time")
                 .let { if (it > 0L) it else sessionDuration }
 
-            var resolvedRxSpeed = rxSpeed
-            var resolvedTxSpeed = txSpeed
-            var hasLiveRate = dataMap.containsKey("realtime_rx_thrpt") ||
-                dataMap.containsKey("realtime_tx_thrpt") ||
-                dataMap.containsKey("down_speed") ||
-                dataMap.containsKey("up_speed")
+            // Cumulative counter source for Priority 2 speed delta (session preferred, fallback total)
+            val cumulativeRx = sessionRx ?: totalRx
+            val cumulativeTx = sessionTx ?: totalTx
 
-            if (previousSnapshot != null && previousSnapshot.sourceAvailable) {
-                val elapsedMs = nowMs - previousSnapshot.fetchedAtMs
-                if (elapsedMs in 500L..30_000L) {
-                    if (resolvedRxSpeed == 0L && sessionRx > previousSnapshot.usage.sessionRxBytes) {
-                        resolvedRxSpeed = ((sessionRx - previousSnapshot.usage.sessionRxBytes) * 1000L) / elapsedMs
-                        hasLiveRate = true
-                    }
-                    if (resolvedTxSpeed == 0L && sessionTx > previousSnapshot.usage.sessionTxBytes) {
-                        resolvedTxSpeed = ((sessionTx - previousSnapshot.usage.sessionTxBytes) * 1000L) / elapsedMs
-                        hasLiveRate = true
-                    }
-                }
+            val parsedDevices = parseDeviceLists(dataMap)
+            val hasUsageData = sessionRx != null || sessionTx != null ||
+                monthlyRx != null || monthlyTx != null ||
+                totalRx != null || totalTx != null
+
+            val available = hasCoreFields && !(explicitlyLoggedOut && parsedDevices.isEmpty() && !hasUsageData && directRxSpeed == null)
+
+            val speedEval = if (speedEngine != null) {
+                speedEngine.evaluate(
+                    SpeedMeasurementEngine.EvaluationInput(
+                        routerReachable = available,
+                        directRxBytesPerSec = directRxSpeed,
+                        directTxBytesPerSec = directTxSpeed,
+                        cumulativeRxBytes = cumulativeRx,
+                        cumulativeTxBytes = cumulativeTx,
+                        sessionUptimeSec = sessionDuration,
+                        monotonicMs = monotonicMs
+                    )
+                )
+            } else {
+                statelessEvaluateSpeed(
+                    available = available,
+                    directRx = directRxSpeed,
+                    directTx = directTxSpeed,
+                    cumulativeRx = cumulativeRx,
+                    cumulativeTx = cumulativeTx,
+                    sessionDuration = sessionDuration,
+                    previousSnapshot = previousSnapshot,
+                    monotonicMs = monotonicMs
+                )
             }
 
             val networkMode = pickString(dataMap, "network_type", "wan_network_type", "net_mode", "sys_mode")
@@ -127,39 +159,40 @@ object RouterTelemetryParser {
             }
             val signalBars = pickString(dataMap, "signalbar", "signal_bar", "signal_level").toIntOrNull() ?: -1
             val rsrp = pickString(dataMap, "lte_rsrp", "rsrp")
+            val rsrq = pickString(dataMap, "lte_rsrq", "rsrq")
             val sinr = pickString(dataMap, "lte_sinr", "sinr")
+            val rssi = pickString(dataMap, "lte_rssi", "rssi")
             val wanIp = pickString(dataMap, "wan_active_ip", "wan_ipaddr", "ipv4_wan_ipaddr", "wan_ip")
 
-            val parsedDevices = parseDeviceLists(dataMap)
             val enrichedDevices = computePerDeviceSpeedDeltas(
                 parsedDevices,
                 previousSnapshot,
-                nowMs
+                monotonicMs
             )
-
-            val hasUsageData = sessionRx > 0L || sessionTx > 0L ||
-                monthlyRx > 0L || monthlyTx > 0L ||
-                totalRx > 0L || totalTx > 0L ||
-                dataMap.containsKey("realtime_rx_bytes") || dataMap.containsKey("monthly_rx_bytes")
-
-            val available = hasCoreFields && !(explicitlyLoggedOut && enrichedDevices.isEmpty() && !hasUsageData && !hasLiveRate)
 
             RouterTelemetrySnapshot(
                 fetchedAtMs = nowMs,
+                monotonicMs = monotonicMs,
                 sourceAvailable = available,
                 requiresLogin = explicitlyLoggedOut && !available,
+                wifiConnected = wifiConnected,
                 routerUrl = routerUrl,
                 errorMessage = if (available) "" else "يرجى تسجيل الدخول في تبويب «لوحة الراوتر» لعرض البيانات.",
                 speed = SpeedStats(
-                    downloadBytesPerSec = resolvedRxSpeed.coerceAtLeast(0L),
-                    uploadBytesPerSec = resolvedTxSpeed.coerceAtLeast(0L),
+                    downloadBytesPerSec = speedEval.downloadBytesPerSec,
+                    uploadBytesPerSec = speedEval.uploadBytesPerSec,
+                    source = speedEval.source,
+                    confidence = speedEval.confidence,
+                    sourceDetail = speedEval.detailNote,
                     networkMode = networkMode,
                     band = formattedBand,
                     signalBars = signalBars,
                     rsrp = rsrp,
+                    rsrq = rsrq,
                     sinr = sinr,
+                    rssi = rssi,
                     wanIp = wanIp,
-                    hasLiveRate = hasLiveRate || resolvedRxSpeed > 0L || resolvedTxSpeed > 0L
+                    gatewayLatencyMs = gatewayLatencyMs
                 ),
                 usage = UsageStats(
                     sessionRxBytes = sessionRx,
@@ -178,11 +211,57 @@ object RouterTelemetryParser {
         } catch (ex: Exception) {
             RouterTelemetrySnapshot(
                 fetchedAtMs = nowMs,
+                monotonicMs = monotonicMs,
                 sourceAvailable = false,
+                wifiConnected = wifiConnected,
                 routerUrl = routerUrl,
-                errorMessage = ex.localizedMessage ?: "خطأ في قراءة استجابة الراوتر"
+                errorMessage = ex.localizedMessage ?: "خطأ في قراءة استجابة الراوتر",
+                speed = SpeedStats(
+                    source = SpeedMeasurementSource.NO_RECENT_READING,
+                    confidence = ConfidenceLevel.LOW,
+                    gatewayLatencyMs = gatewayLatencyMs
+                )
             )
         }
+    }
+
+    private fun statelessEvaluateSpeed(
+        available: Boolean,
+        directRx: Long?,
+        directTx: Long?,
+        cumulativeRx: Long?,
+        cumulativeTx: Long?,
+        sessionDuration: Long,
+        previousSnapshot: RouterTelemetrySnapshot?,
+        monotonicMs: Long
+    ): SpeedMeasurementEngine.EvaluationResult {
+        val tempEngine = SpeedMeasurementEngine { monotonicMs }
+        if (previousSnapshot != null && previousSnapshot.sourceAvailable) {
+            val prevRx = previousSnapshot.usage.sessionRxBytes ?: previousSnapshot.usage.totalRxBytes
+            val prevTx = previousSnapshot.usage.sessionTxBytes ?: previousSnapshot.usage.totalTxBytes
+            tempEngine.evaluate(
+                SpeedMeasurementEngine.EvaluationInput(
+                    routerReachable = true,
+                    directRxBytesPerSec = null,
+                    directTxBytesPerSec = null,
+                    cumulativeRxBytes = prevRx,
+                    cumulativeTxBytes = prevTx,
+                    sessionUptimeSec = previousSnapshot.usage.sessionDurationSec,
+                    monotonicMs = previousSnapshot.monotonicMs
+                )
+            )
+        }
+        return tempEngine.evaluate(
+            SpeedMeasurementEngine.EvaluationInput(
+                routerReachable = available,
+                directRxBytesPerSec = directRx,
+                directTxBytesPerSec = directTx,
+                cumulativeRxBytes = cumulativeRx,
+                cumulativeTxBytes = cumulativeTx,
+                sessionUptimeSec = sessionDuration,
+                monotonicMs = monotonicMs
+            )
+        )
     }
 
     private fun unwrapDataMap(root: Map<String, Any?>): Map<String, Any?> {
@@ -296,15 +375,16 @@ object RouterTelemetryParser {
         val totalFlux = parseNullableSizeToBytes(obj, "total_bytes", "flux", "traffic", "bytes")
         val finalRx = rxBytes ?: if (totalFlux != null && txBytes == null) totalFlux else null
 
-        val dlSpeed = parseNullableRateToBytesPerSec(
+        val dlSpeed = pickNullableRateToBytesPerSec(
             obj,
             "rx_speed", "down_speed", "download_speed", "rx_rate", "down_rate", "cur_down_speed"
         )
-        val ulSpeed = parseNullableRateToBytesPerSec(
+        val ulSpeed = pickNullableRateToBytesPerSec(
             obj,
             "tx_speed", "up_speed", "upload_speed", "tx_rate", "up_rate", "cur_up_speed"
         )
-        val linkRate = parseNullableIntField(obj, "link_rate", "phy_rate", "txrate", "speed_mbps", "rate")
+        // link_rate is strictly stored separately as PHY link speed (never treated as internet speed)
+        val linkRate = parseNullableIntField(obj, "link_rate", "phy_rate", "txrate", "speed_mbps")
         val rssi = pickString(obj, "rssi", "signal", "signal_strength")
 
         return ConnectedDeviceInfo(
@@ -369,11 +449,13 @@ object RouterTelemetryParser {
     private fun computePerDeviceSpeedDeltas(
         devices: List<ConnectedDeviceInfo>,
         previousSnapshot: RouterTelemetrySnapshot?,
-        nowMs: Long
+        monotonicMs: Long
     ): List<ConnectedDeviceInfo> {
         if (previousSnapshot == null || !previousSnapshot.sourceAvailable) return devices
-        val elapsedMs = nowMs - previousSnapshot.fetchedAtMs
-        if (elapsedMs !in 500L..30_000L) return devices
+        val elapsedMs = monotonicMs - previousSnapshot.monotonicMs
+        if (elapsedMs !in SpeedMeasurementEngine.MIN_VALID_INTERVAL_MS..SpeedMeasurementEngine.MAX_VALID_INTERVAL_MS) {
+            return devices
+        }
 
         val prevMap = previousSnapshot.devices.associateBy { it.id }
         return devices.map { dev ->
@@ -382,14 +464,16 @@ object RouterTelemetryParser {
                 val curRx = dev.rxBytes
                 val oldRx = prev.rxBytes
                 if (curRx != null && oldRx != null && curRx >= oldRx) {
-                    ((curRx - oldRx) * 1000L) / elapsedMs
+                    SpeedMeasurementEngine.safeComputeBytesPerSec(curRx - oldRx, elapsedMs)
+                        ?.takeIf { it <= SpeedMeasurementEngine.MAX_REALISTIC_BYTES_PER_SEC }
                 } else null
             }
             val ul = dev.uploadBps ?: run {
                 val curTx = dev.txBytes
                 val oldTx = prev.txBytes
                 if (curTx != null && oldTx != null && curTx >= oldTx) {
-                    ((curTx - oldTx) * 1000L) / elapsedMs
+                    SpeedMeasurementEngine.safeComputeBytesPerSec(curTx - oldTx, elapsedMs)
+                        ?.takeIf { it <= SpeedMeasurementEngine.MAX_REALISTIC_BYTES_PER_SEC }
                 } else null
             }
             dev.copy(downloadBps = dl, uploadBps = ul)
@@ -431,16 +515,13 @@ object RouterTelemetryParser {
         return digits.toIntOrNull()
     }
 
-    private fun parseSizeToBytes(obj: Map<String, Any?>, vararg keys: String): Long {
-        return parseNullableSizeToBytes(obj, *keys) ?: 0L
-    }
-
     private fun parseNullableSizeToBytes(obj: Map<String, Any?>, vararg keys: String): Long? {
         val raw = pickString(obj, *keys)
         if (raw.isBlank()) return null
-        raw.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+        raw.toLongOrNull()?.let { return if (it >= 0L) it else null }
         val match = SIZE_WITH_UNIT_REGEX.matchEntire(raw) ?: return null
         val num = match.groupValues[1].toDoubleOrNull() ?: return null
+        if (num < 0.0) return null
         val unit = match.groupValues[2].uppercase(Locale.US)
         val multiplier = when (unit) {
             "B", "" -> 1.0
@@ -453,37 +534,19 @@ object RouterTelemetryParser {
         return (num * multiplier).toLong().coerceAtLeast(0L)
     }
 
-    private fun parseRateToBytesPerSec(obj: Map<String, Any?>, vararg keys: String): Long {
-        return parseNullableRateToBytesPerSec(obj, *keys) ?: 0L
-    }
-
-    private fun parseNullableRateToBytesPerSec(obj: Map<String, Any?>, vararg keys: String): Long? {
-        val raw = pickString(obj, *keys)
-        if (raw.isBlank()) return null
-        raw.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
-        val match = RATE_WITH_UNIT_REGEX.matchEntire(raw) ?: return null
-        val num = match.groupValues[1].toDoubleOrNull() ?: return null
-        val unit = match.groupValues[2].lowercase(Locale.US)
-        val bytesPerSec = when {
-            unit.startsWith("gbps") -> num * 1_000_000_000.0 / 8.0
-            unit.startsWith("mbps") -> num * 1_000_000.0 / 8.0
-            unit.startsWith("kbps") -> num * 1_000.0 / 8.0
-            unit.startsWith("bps") -> num / 8.0
-            unit.startsWith("gb/s") -> num * 1024.0 * 1024.0 * 1024.0
-            unit.startsWith("mb/s") -> num * 1024.0 * 1024.0
-            unit.startsWith("kb/s") -> num * 1024.0
-            else -> num
+    private fun pickNullableRateToBytesPerSec(obj: Map<String, Any?>, vararg keys: String): Long? {
+        for (key in keys) {
+            val raw = obj[key]?.toString()?.trim().orEmpty()
+            if (raw.isEmpty() || raw.equals("null", true) || raw.equals("undefined", true)) continue
+            val parsed = SpeedMeasurementEngine.parseThroughputToBytesPerSec(raw)
+            if (parsed != null) return parsed
         }
-        return bytesPerSec.toLong().coerceAtLeast(0L)
+        return null
     }
 
     private val MAC_REGEX = Regex("^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
     private val SIZE_WITH_UNIT_REGEX = Regex("^(\\d+(?:\\.\\d+)?)\\s*([KMGTP]?B?)$", RegexOption.IGNORE_CASE)
-    private val RATE_WITH_UNIT_REGEX = Regex("^(\\d+(?:\\.\\d+)?)\\s*([KMG]?b/s|[KMG]?bps|[KMG]?B/s)?$", RegexOption.IGNORE_CASE)
 
-    /**
-     * Lightweight pure-Kotlin JSON parser avoiding Android org.json stubs in unit tests.
-     */
     private class SimpleJson(private val src: String) {
         private var pos = 0
 
@@ -515,7 +578,7 @@ object RouterTelemetryParser {
         }
 
         private fun readObject(): Map<String, Any?> {
-            pos++ // '{'
+            pos++
             val map = LinkedHashMap<String, Any?>()
             skipWs()
             if (pos < src.length && src[pos] == '}') {
@@ -544,7 +607,7 @@ object RouterTelemetryParser {
         }
 
         private fun readArray(): List<Any?> {
-            pos++ // '['
+            pos++
             val list = ArrayList<Any?>()
             skipWs()
             if (pos < src.length && src[pos] == ']') {
@@ -567,7 +630,7 @@ object RouterTelemetryParser {
         }
 
         private fun readString(): String {
-            pos++ // '"'
+            pos++
             val sb = StringBuilder()
             while (pos < src.length) {
                 val ch = src[pos++]

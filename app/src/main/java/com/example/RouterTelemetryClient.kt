@@ -1,27 +1,22 @@
 package com.example
 
 import android.net.Network
+import android.os.SystemClock
 import android.webkit.CookieManager
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * Real telemetry client for ZLT S25 (Tozed reqproc / goform) routers.
- * Works both inside the authenticated WebView session and directly via Wi-Fi Network binding.
+ * Uses Network.openConnection() directly on Wi-Fi without process-wide network binding.
  */
 object RouterTelemetryClient {
 
     private const val TOZED_CMD_FIELDS =
-        "loginfo,modem_main_state,network_type,lte_band,band,signalbar,lte_rsrp,lte_rsrq,lte_sinr," +
+        "loginfo,modem_main_state,network_type,lte_band,band,signalbar,lte_rsrp,lte_rsrq,lte_sinr,lte_rssi," +
             "wan_ipaddr,wan_active_ip,ipv4_wan_ipaddr," +
             "realtime_tx_thrpt,realtime_rx_thrpt,down_speed,up_speed," +
             "realtime_tx_bytes,realtime_rx_bytes,realtime_time," +
@@ -47,10 +42,11 @@ object RouterTelemetryClient {
                 if (idx >= paths.length) {
                   window.__zltTelemetryBusy = false;
                   if (window.ZltTelemetryBridge) {
-                    window.ZltTelemetryBridge.onTelemetryJson("");
+                    window.ZltTelemetryBridge.onTelemetryJson("", -1);
                   }
                   return;
                 }
+                var t0 = performance.now();
                 fetch(paths[idx] + "&_=" + Date.now(), {
                   method: "GET",
                   credentials: "include",
@@ -62,9 +58,10 @@ object RouterTelemetryClient {
                 }).then(function(txt) {
                   var trimmed = (txt || "").trim();
                   if (trimmed.indexOf("{") === 0) {
+                    var lat = Math.round(performance.now() - t0);
                     window.__zltTelemetryBusy = false;
                     if (window.ZltTelemetryBridge) {
-                      window.ZltTelemetryBridge.onTelemetryJson(trimmed);
+                      window.ZltTelemetryBridge.onTelemetryJson(trimmed, lat);
                     }
                   } else {
                     tryNext(idx + 1);
@@ -81,8 +78,28 @@ object RouterTelemetryClient {
     fun fetchDirectlyOverWifi(
         wifiNetwork: Network?,
         routerUrl: String,
-        previousSnapshot: RouterTelemetrySnapshot?
+        previousSnapshot: RouterTelemetrySnapshot?,
+        speedEngine: SpeedMeasurementEngine? = null
     ): RouterTelemetrySnapshot {
+        val nowWall = System.currentTimeMillis()
+        val nowMono = speedEngine?.currentMonotonicTimeMs() ?: SystemClock.elapsedRealtime()
+
+        if (wifiNetwork == null) {
+            speedEngine?.resetBaseline()
+            return RouterTelemetrySnapshot(
+                fetchedAtMs = nowWall,
+                monotonicMs = nowMono,
+                sourceAvailable = false,
+                wifiConnected = false,
+                routerUrl = routerUrl,
+                errorMessage = "شبكة Wi-Fi غير متصلة بالراوتر.",
+                speed = SpeedStats(
+                    source = SpeedMeasurementSource.DISCONNECTED,
+                    confidence = ConfidenceLevel.LOW
+                )
+            )
+        }
+
         val scheme = RouterNetworkHelper.extractScheme(routerUrl).ifBlank { "http" }
         val host = RouterNetworkHelper.extractHost(routerUrl)
             .takeIf { RouterNetworkHelper.isPrivateLanIp(it) }
@@ -99,14 +116,10 @@ object RouterTelemetryClient {
         for (relPath in TELEMETRY_RELATIVE_PATHS) {
             val fullUrl = "$baseUrl$relPath&_=${System.currentTimeMillis()}"
             var conn: HttpURLConnection? = null
+            val startedMono = SystemClock.elapsedRealtime()
             try {
                 val urlObj = URL(fullUrl)
-                conn = (if (wifiNetwork != null) {
-                    wifiNetwork.openConnection(urlObj)
-                } else {
-                    urlObj.openConnection()
-                }) as HttpURLConnection
-
+                conn = RouterWifiHttpProxy.openBoundConnection(wifiNetwork, urlObj, fullUrl)
                 conn.connectTimeout = 3000
                 conn.readTimeout = 3500
                 conn.requestMethod = "GET"
@@ -117,19 +130,8 @@ object RouterTelemetryClient {
                     conn.setRequestProperty("Cookie", cookies)
                 }
 
-                if (conn is HttpsURLConnection && RouterNetworkHelper.shouldProceedLocalSsl(fullUrl)) {
-                    val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                    })
-                    val sslCtx = SSLContext.getInstance("TLS")
-                    sslCtx.init(null, trustAll, SecureRandom())
-                    conn.sslSocketFactory = sslCtx.socketFactory
-                    conn.setHostnameVerifier { hostname, _ -> RouterNetworkHelper.isPrivateLanIp(hostname) }
-                }
-
                 val code = conn.responseCode
+                val latencyMs = (SystemClock.elapsedRealtime() - startedMono).coerceAtLeast(0L)
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val body = if (stream != null) {
                     BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { it.readText() }
@@ -141,14 +143,28 @@ object RouterTelemetryClient {
                     return RouterTelemetryParser.parsePayload(
                         rawJson = body,
                         routerUrl = "$baseUrl/",
-                        previousSnapshot = previousSnapshot
+                        previousSnapshot = previousSnapshot,
+                        speedEngine = speedEngine,
+                        nowMs = System.currentTimeMillis(),
+                        monotonicMs = SystemClock.elapsedRealtime(),
+                        gatewayLatencyMs = latencyMs,
+                        wifiConnected = true
                     )
                 } else if (code == 401 || code == 403) {
+                    speedEngine?.resetBaseline()
                     return RouterTelemetrySnapshot(
+                        fetchedAtMs = System.currentTimeMillis(),
+                        monotonicMs = SystemClock.elapsedRealtime(),
                         sourceAvailable = false,
                         requiresLogin = true,
+                        wifiConnected = true,
                         routerUrl = "$baseUrl/",
-                        errorMessage = "يرجى تسجيل الدخول في تبويب «لوحة الراوتر» لعرض البيانات."
+                        errorMessage = "يرجى تسجيل الدخول في تبويب «لوحة الراوتر» لعرض البيانات.",
+                        speed = SpeedStats(
+                            source = SpeedMeasurementSource.NO_RECENT_READING,
+                            confidence = ConfidenceLevel.LOW,
+                            gatewayLatencyMs = latencyMs
+                        )
                     )
                 }
             } catch (ex: Exception) {
@@ -158,11 +174,19 @@ object RouterTelemetryClient {
             }
         }
 
+        speedEngine?.resetBaseline()
         return RouterTelemetrySnapshot(
+            fetchedAtMs = System.currentTimeMillis(),
+            monotonicMs = SystemClock.elapsedRealtime(),
             sourceAvailable = false,
             requiresLogin = false,
+            wifiConnected = true,
             routerUrl = "$baseUrl/",
-            errorMessage = lastError.ifBlank { "تعذر قراءة بيانات القياس من الراوتر ($host)." }
+            errorMessage = lastError.ifBlank { "تعذر قراءة بيانات القياس من الراوتر ($host)." },
+            speed = SpeedStats(
+                source = SpeedMeasurementSource.DISCONNECTED,
+                confidence = ConfidenceLevel.LOW
+            )
         )
     }
 }

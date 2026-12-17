@@ -129,12 +129,13 @@ class ExampleUnitTest {
   @Test
   fun telemetryFormatter_usesWesternDigitsAndUnits() {
     assertEquals("1.00 MB", TelemetryFormatter.formatBytes(1024L * 1024L))
-    assertEquals("4.00 Mbps", TelemetryFormatter.formatSpeedBytesPerSec(500_000L))
+    assertEquals("4.00 Mbps", TelemetryFormatter.formatSpeedBitsPerSec(500_000L))
+    assertEquals("488.3 KB/s", TelemetryFormatter.formatSpeedBytesPerSec(500_000L))
     assertEquals("01:01:01", TelemetryFormatter.formatDuration(3661L))
   }
 
   @Test
-  fun manifestAndSecurityConfig_enableCleartextAndAvoidLocationPermission() {
+  fun manifestAndSecurityConfig_enableCleartextAndServiceAndAvoidLocationPermission() {
     val manifest = File("src/main/AndroidManifest.xml").takeIf { it.exists() }
       ?: File("app/src/main/AndroidManifest.xml")
     assertTrue(manifest.exists())
@@ -142,6 +143,10 @@ class ExampleUnitTest {
     assertTrue(manifestXml.contains("android.permission.INTERNET"))
     assertTrue(manifestXml.contains("android.permission.ACCESS_NETWORK_STATE"))
     assertTrue(manifestXml.contains("android.permission.ACCESS_WIFI_STATE"))
+    assertTrue(manifestXml.contains("android.permission.POST_NOTIFICATIONS"))
+    assertTrue(manifestXml.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC"))
+    assertTrue(manifestXml.contains("SpeedMonitorService"))
+    assertTrue(manifestXml.contains("android:foregroundServiceType=\"dataSync\""))
     assertTrue(manifestXml.contains("android:usesCleartextTraffic=\"true\""))
     assertTrue(manifestXml.contains("android.webkit.WebView.MetricsOptOut"))
     assertFalse("Location permission must not be requested", manifestXml.contains("ACCESS_FINE_LOCATION"))
